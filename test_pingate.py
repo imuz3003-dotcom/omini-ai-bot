@@ -10,7 +10,10 @@ Ishga tushirish:  python -m unittest test_pingate -v
 import inspect
 import os
 import sys
+import threading
+import time
 import unittest
+from concurrent.futures import ThreadPoolExecutor
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 if hasattr(sys.stdout, "reconfigure"):
@@ -441,3 +444,218 @@ class AttemptLedger(unittest.TestCase):
         self.assertEqual(self.gate.stage(1, last_auth=self.stale), "locked")
         self.assertGreater(self.gate.lock_left(1), 0.0)
         self.assertEqual(self.gate.submit(1, "4913"), "locked")
+
+
+class FakeCursor:
+    def __init__(self, conn):
+        self.conn = conn
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *exc):
+        return False
+
+    def execute(self, sql, params=()):
+        self.conn.executed.append((" ".join(sql.split()), params))
+
+    def fetchone(self):
+        return self.conn.row
+
+    def fetchall(self):
+        return self.conn.rows or []
+
+
+class FakeConnection:
+    def __init__(self, row=None, rows=None, broken=False):
+        self.executed = []
+        self.row = row
+        self.rows = rows
+        self.closed = 0
+        if broken:
+            raise ConnectionError("Postgres ulanmadi")
+
+    def cursor(self):
+        return FakeCursor(self)
+
+    def close(self):
+        self.closed += 1
+
+
+class PinStore(unittest.TestCase):
+    def test_register_creates_the_table_once(self):
+        conn = FakeConnection()
+        store = pingate.PinStore("postgresql://x/y", connector=lambda dsn: conn)
+        store.register()
+        sql = conn.executed[0][0]
+        self.assertIn("CREATE TABLE IF NOT EXISTS user_pin", sql)
+        self.assertIn("salt BYTEA", sql)
+
+    def test_get_returns_bytes(self):
+        conn = FakeConnection(row=(memoryview(b"s" * 16), memoryview(b"h" * 32)))
+        store = pingate.PinStore("dsn", connector=lambda dsn: conn)
+        row = store.get(42)
+        self.assertEqual(row["salt"], b"s" * 16)
+        self.assertEqual(row["pin_hash"], b"h" * 32)
+        sql, params = conn.executed[0]
+        self.assertIn("FROM user_pin WHERE user_id=%s", sql)
+        self.assertEqual(params, (42,))
+
+    def test_get_none_when_absent(self):
+        store = pingate.PinStore("dsn", connector=lambda dsn: FakeConnection(row=None))
+        self.assertIsNone(store.get(42))
+
+    def test_set_pin_upserts_four_params(self):
+        conn = FakeConnection()
+        store = pingate.PinStore("dsn", connector=lambda dsn: conn)
+        store.set_pin(42, b"s" * 16, b"h" * 32)
+        sql, params = conn.executed[0]
+        self.assertIn("ON CONFLICT (user_id) DO UPDATE", sql)
+        self.assertEqual(params[:3], (42, b"s" * 16, b"h" * 32))
+        self.assertIsInstance(params[3], float)
+
+    def test_clear_deletes(self):
+        conn = FakeConnection()
+        store = pingate.PinStore("dsn", connector=lambda dsn: conn)
+        store.clear(42)
+        self.assertIn("DELETE FROM user_pin WHERE user_id=%s", conn.executed[0][0])
+
+    def test_broken_connection_raises_pin_unavailable(self):
+        def connector(dsn):
+            return FakeConnection(broken=True)
+        store = pingate.PinStore("dsn", connector=connector)
+        with self.assertRaises(pingate.PinUnavailable):
+            store.get(42)
+
+    def test_cached_connection_is_dropped_after_failure(self):
+        calls = []
+
+        def connector(dsn):
+            calls.append(dsn)
+            return FakeConnection(broken=(len(calls) == 1)) if len(calls) == 1 else FakeConnection()
+
+        store = pingate.PinStore("dsn", connector=connector)
+        with self.assertRaises(pingate.PinUnavailable):
+            store.get(42)
+        store.get(42)  # ikkinchi urinish yangi ulanish ochadi
+        self.assertEqual(len(calls), 2)
+
+    def test_a_dead_connection_is_dropped_not_reused(self):
+        # Neon pooler idle'da uzadi: ulanish OCHILGAN, keyin so'rov o'ldi.
+        # Kesh'dagi o'lik ulanish qolsa gate abadiy `unavailable` bo'lib qoladi.
+        made = []
+
+        def connector(dsn):
+            made.append(DeadConnection() if not made else FakeConnection(row=None))
+            return made[-1]
+
+        store = pingate.PinStore("dsn", connector=connector)
+        with self.assertRaises(pingate.PinUnavailable):
+            store.get(42)
+        self.assertIsNone(store.get(42), "ikkinchi urinish yangi ulanishda o'qiydi")
+        self.assertEqual(len(made), 2)
+        self.assertEqual(made[0].closed, 1, "o'lik ulanish yopilgan bo'lishi kerak")
+
+    def test_text_user_id_is_cast_to_bigint_param(self):
+        # callback va `/pinreset` ID'ni matn beradi: `int` ularni bitta qatorga
+        # yig'adi, son bo'lmaganini esa dardagi joyda bildiradi (baza holati
+        # emas — shuning uchun PinUnavailable EMAS).
+        conn = FakeConnection()
+        store = pingate.PinStore("dsn", connector=lambda dsn: conn)
+        store.set_pin("42", b"s" * 16, b"h" * 32)
+        self.assertEqual(conn.executed[0][1][:1], (42,))
+        with self.assertRaises(ValueError):
+            store.clear("abc")
+
+    def test_get_row_is_real_bytes_not_a_memoryview(self):
+        # driver BYTEA'ni memoryview qaytarsa ham `bytes` bo'lishi shart —
+        # Gate `hmac.compare_digest`ga bayt ko'rinishini oladi.
+        conn = FakeConnection(row=(memoryview(b"s" * 16), memoryview(b"h" * 32)))
+        store = pingate.PinStore("dsn", connector=lambda dsn: conn)
+        row = store.get(42)
+        self.assertIsInstance(row["salt"], bytes)
+        self.assertIsInstance(row["pin_hash"], bytes)
+
+    def test_failure_text_never_leaks_the_dsn_or_password(self):
+        for dsn in ("postgresql://pinbot:SuperSecret@ep-x.pooler.neon.tech/db",
+                    "host=ep-x dbname=d user=pinbot password=SuperSecret"):
+            with self.subTest(form=dsn.split("://")[0]):
+                conn = LeakConnection("connection to ep-x failed: " + dsn)
+                store = pingate.PinStore(dsn, connector=lambda dsn: conn)
+                with self.assertRaises(pingate.PinUnavailable) as caught:
+                    store.get(42)
+                text = str(caught.exception)
+                self.assertNotIn("SuperSecret", text)
+                self.assertNotIn(dsn, text)
+                self.assertIn("connection to ep-x failed", text, "asl sabab saqlanadi")
+
+    def test_one_cached_connection_is_shared_serially_by_threads(self):
+        # Task 7 `asyncio.to_thread` orqali chaqiradi: bitta ulanish ikki
+        # thread'da bir vaqtda ishlamasligi kerak — psycopg buni o'zi himoya
+        # qilmaydi, shuning uchun PinStore o'q bilan ketma-ketlashtiradi.
+        conn = StrictConnection()
+        store = pingate.PinStore("dsn", connector=lambda dsn: conn)
+        with ThreadPoolExecutor(max_workers=8) as pool:
+            granted = list(pool.map(lambda _: store.get(42) is not None, range(8)))
+        self.assertTrue(all(granted), granted)
+        self.assertEqual(conn.overlaps, 0, "ulanish ikki thread'da bir vaqtda")
+
+
+class DeadConnection:
+    """Ulanib bo'lgandan keyin o'lgan holat: `cursor()` da u qaytarilmaydi."""
+
+    def __init__(self):
+        self.closed = 0
+
+    def cursor(self):
+        raise ConnectionError("server closed the connection unexpectedly")
+
+    def close(self):
+        self.closed += 1
+
+
+class LeakConnection:
+    def __init__(self, message):
+        self.message = message
+        self.closed = 0
+
+    def cursor(self):
+        raise RuntimeError(self.message)
+
+    def close(self):
+        self.closed += 1
+
+
+class StrictCursor:
+    def __init__(self, conn):
+        self.conn = conn
+
+    def __enter__(self):
+        self.conn.active += 1
+        if self.conn.active > 1:
+            self.conn.overlaps += 1
+            raise RuntimeError("connection busy")
+        return self
+
+    def __exit__(self, *exc):
+        self.conn.active -= 1
+        return False
+
+    def execute(self, sql, params=()):
+        time.sleep(0.02)
+
+    def fetchone(self):
+        return (b"s" * 16, b"h" * 32)
+
+
+class StrictConnection:
+    def __init__(self):
+        self.active = 0
+        self.overlaps = 0
+
+    def cursor(self):
+        return StrictCursor(self)
+
+    def close(self):
+        pass
+

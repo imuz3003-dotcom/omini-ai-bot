@@ -8,6 +8,7 @@ shuning uchun ikkalasini ham taqlid obyektlar bilan sinash mumkin.
 import hashlib
 import hmac
 import secrets
+import threading
 import time
 
 PIN_LENGTH = 4
@@ -216,3 +217,105 @@ class Gate:
             self._flows.pop(user_id, None)
             return "locked"
         return "wrong"
+
+
+def _dsn_password(dsn):
+    """DSN'dagi parolni alohida ajratadi: xato matni satrning o'zini qaytarsa
+    ham, u log'ga chiqmasligi kerak."""
+    _scheme, sep, rest = dsn.partition("://")
+    if sep:
+        creds, at, _host = rest.partition("@")
+        if at:
+            _user, colon, password = creds.partition(":")
+            return password if colon else ""
+    for token in dsn.replace("'", " ").split():
+        if token.lower().startswith("password="):
+            return token.split("=", 1)[1]
+    return ""
+
+
+class PinStore:
+    """`user_pin` jadvali — yagona joy. Ulanish uzilsa keyingi chaqiruvda qayta
+    ochiladi (Neon pooler idle'da uzadi), shuning uchun bu yerda pool emas,
+    bitta ulanish saqlanadi: PIN amallari sessiyada 1-2 marta bo'ladi.
+
+    Bitta ulanish thread-safe EMAS, bot esa `asyncio.to_thread` orqali
+    keladi — shuning uchun har bir so'rov `_lock` ostida ketma-ketlashadi.
+    """
+
+    def __init__(self, dsn, connector=None):
+        self.dsn = dsn
+        self._connector = connector or self._psycopg_connect
+        self._conn = None
+        self._lock = threading.Lock()
+        self._secrets = [s for s in (dsn, _dsn_password(dsn)) if s]
+
+    @staticmethod
+    def _psycopg_connect(dsn):
+        import psycopg
+        return psycopg.connect(dsn, autocommit=True, connect_timeout=8)
+
+    def _connection(self):
+        if self._conn is None:
+            self._conn = self._connector(self.dsn)
+        return self._conn
+
+    def _reason(self, error):
+        """PinUnavailable matni: sabab saqlanadi, lekin DSN/parol o'chiriladi."""
+        text = "%s: %s" % (type(error).__name__, error)
+        for secret in self._secrets:
+            text = text.replace(secret, "***")
+        return text
+
+    def _run(self, sql, params=(), fetch=None):
+        with self._lock:
+            conn = None
+            try:
+                conn = self._connection()
+                with conn.cursor() as cur:
+                    cur.execute(sql, params)
+                    if fetch == "one":
+                        return cur.fetchone()
+                return None
+            except Exception as error:
+                self._conn = None
+                if conn is not None:
+                    try:
+                        conn.close()
+                    except Exception:
+                        pass
+                raise PinUnavailable(self._reason(error)) from error
+
+    def register(self):
+        self._run(
+            """
+            CREATE TABLE IF NOT EXISTS user_pin(
+                user_id BIGINT PRIMARY KEY,
+                salt BYTEA NOT NULL,
+                pin_hash BYTEA NOT NULL,
+                pin_set_at DOUBLE PRECISION NOT NULL
+            )
+            """
+        )
+
+    def get(self, user_id):
+        row = self._run("SELECT salt, pin_hash FROM user_pin WHERE user_id=%s",
+                        (int(user_id),), fetch="one")
+        if row is None:
+            return None
+        return {"salt": bytes(row[0]), "pin_hash": bytes(row[1])}
+
+    def set_pin(self, user_id, salt, pin_hash):
+        self._run(
+            """
+            INSERT INTO user_pin(user_id, salt, pin_hash, pin_set_at)
+            VALUES(%s, %s, %s, %s)
+            ON CONFLICT (user_id) DO UPDATE
+              SET salt = EXCLUDED.salt, pin_hash = EXCLUDED.pin_hash,
+                  pin_set_at = EXCLUDED.pin_set_at
+            """,
+            (int(user_id), salt, pin_hash, time.time()),
+        )
+
+    def clear(self, user_id):
+        self._run("DELETE FROM user_pin WHERE user_id=%s", (int(user_id),))
