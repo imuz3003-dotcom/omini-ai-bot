@@ -1,0 +1,21 @@
+# 知识卡导出索引文件
+schema_version: 1
+locale: zh-CN
+commit: 5a21439222199bfe85f4431b6b52100658bfd51f
+branch: main
+exported_at: "2026-11-06T09:30:56Z"
+modules:
+    root:
+        dir_name: omini AI Telegram Bot — yadro dasturi
+        title: omini AI Telegram Bot — yadro dasturi
+        scope:
+            - bot.py
+            - botcore.py
+            - render.yaml
+            - requirements.txt
+            - start_bot.bat
+            - .gitignore
+        source_files: []
+        children: []
+        depends_on: []
+        related_to: []

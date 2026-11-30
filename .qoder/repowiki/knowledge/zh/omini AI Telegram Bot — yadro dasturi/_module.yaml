@@ -1,0 +1,51 @@
+schema_version: 1
+module_path: root
+title: omini AI Telegram Bot — yadro dasturi
+scope:
+    - bot.py
+    - botcore.py
+    - render.yaml
+    - requirements.txt
+    - start_bot.bat
+    - .gitignore
+source_files: []
+depends_on: []
+related_to: []
+kk_module_id: 3548dc91-7d02-4d85-9729-3065696d67ea
+kk_cards:
+    architecture_design:
+        id: 22dbb1cf-3d79-4069-8532-c5af05a5b995
+        title: omini AI Telegram Bot — yadro dasturi
+    coding_conventions:
+        id: 87e753b3-f496-4753-a185-94766f9c7d1c
+        title: omini AI Telegram Bot — yadro dasturi
+    overview:
+        id: c2199033-7e20-486c-a02d-831fa04540a5
+        title: omini AI Telegram Bot — yadro dasturi
+    tech_stack:
+        id: 2c5c6cd4-fe0c-4647-b39b-220770a0479b
+        title: omini AI Telegram Bot — yadro dasturi
+    unique_setup_and_commands:
+        id: 911b5bc8-2937-4b19-aa2a-b7d006772efb
+        title: omini AI Telegram Bot — yadro dasturi
+    build_system:
+        id: 767b170d-6abe-44fb-85fb-16b7612fd620
+        title: Render Blueprint asosida Python Telegram botini deploy qilish tizimi
+    configuration_system:
+        id: 5b7bcfd4-1176-4f4e-81ae-4e1d09182dd3
+        title: Dotenv + Environment Variables konfiguratsiya tizimi
+    dependency_management:
+        id: fc675178-3a70-48d2-9ab7-de9f118eb201
+        title: Python依赖管理（requirements.txt + 宽松版本约束）
+    error_handling:
+        id: c30f0436-d4eb-44f3-b3c2-24674126e8c6
+        title: "Telegram botdagi xato boshqarish: TelegramAPIError, ImageQuotaError va catch-all middleware"
+    logging_system:
+        id: 73bad127-83a8-4d2d-86ce-66a456848711
+        title: Python logging moduli asosida konsol + aylanuvchi fayl sinkli log tizimi
+kk_repo_cards:
+    - build_system
+    - configuration_system
+    - dependency_management
+    - error_handling
+    - logging_system
