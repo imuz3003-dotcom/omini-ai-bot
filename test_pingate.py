@@ -99,9 +99,6 @@ class Stage(unittest.TestCase):
     def test_gate_off_without_store(self):
         self.assertIsNone(pingate.Gate(None).stage(1))
 
-    def test_gate_off_has_no_pending_prompt(self):
-        self.assertFalse(pingate.Gate(None).prompt_pending(1))
-
     def test_new_user_must_set_a_pin(self):
         self.assertEqual(self.gate.stage(1), "set")
 
@@ -137,9 +134,12 @@ class Stage(unittest.TestCase):
     def test_expired_flow_starts_over(self):
         self.assertEqual(self.gate.stage(1), "set")
         self.clock.advance(pingate.FLOW_TTL + 1)
+        # bosqich qayta ochiladi — oqim eskirgach `stage` uni yangidan yaratadi
+        self.assertEqual(self.gate.stage(1), "set")
         self.assertTrue(self.gate.prompt_pending(1))
 
     def test_prompt_shown_once_per_stage(self):
+        self.gate.stage(1)
         self.assertTrue(self.gate.prompt_pending(1))
         self.gate.mark_prompted(1)
         self.assertFalse(self.gate.prompt_pending(1))

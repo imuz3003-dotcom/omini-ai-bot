@@ -103,11 +103,8 @@ class Gate:
         return STAGE_NAMES[flow["stage"]]
 
     def prompt_pending(self, user_id):
-        """Hozirgi bosqich so'rovi hali ko'rsatilmaganmi; oqim eskirgan bo'lsa qayta ochiladi."""
-        if self.store is None:
-            return False
-        flow = self._flow(user_id) or self._open_flow(user_id)
-        return not flow["asked"]
+        flow = self._flow(user_id)
+        return bool(flow) and not flow["asked"]
 
     def mark_prompted(self, user_id):
         flow = self._flow(user_id)
