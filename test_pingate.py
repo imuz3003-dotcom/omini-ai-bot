@@ -200,6 +200,10 @@ class SetFlow(unittest.TestCase):
         self.gate.submit(1, "4913")
         self.store.unreachable = True
         self.assertEqual(self.gate.submit(1, "4913"), "unavailable")
+        # Qayta urinish holati: oqim joyida, yarim yozuv yo'q — foydalanuvchi
+        # shu tasdiqni qayta yozib olaadi (ikki kirishni boshdan emas).
+        self.assertEqual(self.gate.stage(1), "repeat")
+        self.assertEqual(self.store.rows, {})
 
     def test_begin_set_starts_the_flow_already_asked(self):
         self.gate.begin_set(2)
@@ -215,3 +219,32 @@ class SetFlow(unittest.TestCase):
         self.assertEqual(self.store.rows, {})
         self.assertEqual(self.gate.lock_left(1), 0.0)
         self.assertEqual(self.gate.attempts_left(1), pingate.MAX_ATTEMPTS)
+
+    def test_gate_off_without_store_submit_is_unavailable(self):
+        """`DATABASE_URL` yo'q: gate o'chiq — `submit` ham `unavailable`, oqim ochilmaydi.
+
+        Ikkala yozuv birga: /pin (Task 9) yo'li — foydalanuvchi kodni ikki marta yozadi.
+        """
+        gate = pingate.Gate(None, clock=self.clock)
+        first = gate.submit(1, "4913")
+        second = gate.submit(1, "4913")
+        self.assertEqual(first, "unavailable")
+        self.assertEqual(second, "unavailable")
+        # Uzunlik taqqoslanadi: oqimning o'zini solishtirish xato xabarida PIN chiqarardi.
+        self.assertEqual(len(gate._flows), 0, "o'chiq gate oqim yaratmaydi")
+
+    def test_locked_submit_writes_nothing_and_opens_no_flow(self):
+        """Qulf: `submit` faqat `locked` qaytaradi — oqim ochilmaydi, yozuv o'zgarmaydi."""
+        salt = pingate.new_salt()
+        pin_hash = pingate.hash_pin("4913", salt)
+        self.store.set_pin(1, salt, pin_hash)
+        self.gate._locks[1] = self.clock() + pingate.LOCK_SECONDS
+        self.assertEqual(self.gate.submit(1, "4913"), "locked")
+        self.assertEqual(len(self.gate._flows), 0, "qulf holatida oqim yaratilmaydi")
+        # Qayta yozilganda `submit` yangi salt/hash yaratadi, shuning uchun identiklik
+        # store'ga umuman tegilmaganini bildiradi (xato xabarida hash chiqmasligi uchun
+        # butun qator emas, uzunlik va identiklik tekshiriladi).
+        self.assertEqual(len(self.store.rows), 1)
+        self.assertTrue(self.store.rows[1]["salt"] is salt, "qulf holatida salt o'zgarmaydi")
+        self.assertTrue(self.store.rows[1]["pin_hash"] is pin_hash,
+                        "qulf holatida hash o'zgarmaydi")

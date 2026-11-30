@@ -132,6 +132,9 @@ class Gate:
 
     def submit(self, user_id, raw):
         """PIN oqimidagi yozuvni qayta ishlaydi. Matn/handlersiz: natija kaliti qaytadi."""
+        if self.store is None:
+            # Gate butunlay o'chiq (`stage` ham None): oqim ham, yozuv ham bo'lmaydi.
+            return "unavailable"
         if self.lock_left(user_id) > 0:
             return "locked"
         pin = normalize(raw)
