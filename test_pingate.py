@@ -7,6 +7,7 @@ yoki dispatcher) ekani noaniq qoladi.
 Ishga tushirish:  python -m unittest test_pingate -v
 """
 
+import inspect
 import os
 import sys
 import unittest
@@ -277,8 +278,15 @@ class Verify(unittest.TestCase):
 
     def test_fifth_wrong_pin_locks_for_fifteen_minutes(self):
         self.gate.stage(1, last_auth=self.stale)
-        for _ in range(pingate.MAX_ATTEMPTS):
-            self.gate.submit(1, "0000")
+        # Chegara aniq 5-xatoda: 4-xatoda hamon `wrong` va qulf yo'q. Shart
+        # `>= MAX_ATTEMPTS - 1` ga o'zgartirilsa, 4-submit darhol `locked`
+        # qaytarar edi; keyingi 5-submit esa `submit`ning qulf guardi orqali
+        # ham `locked` bo'lardi va statik soatda `lock_left` baribir
+        # LOCK_SECONDS qolardi — ya'ni eski test xato kodda ham yashil qolar edi.
+        for _ in range(pingate.MAX_ATTEMPTS - 1):
+            self.assertEqual(self.gate.submit(1, "0000"), "wrong")
+        self.assertEqual(self.gate.lock_left(1), 0.0, "4 xatoda qulf bo'lmaydi")
+        self.assertEqual(self.gate.submit(1, "0000"), "locked")
         self.assertEqual(self.gate.lock_left(1), pingate.LOCK_SECONDS)
         self.assertEqual(self.gate.stage(1, last_auth=self.stale), "locked")
 
@@ -306,3 +314,130 @@ class Verify(unittest.TestCase):
         self.gate.stage(1, last_auth=self.stale)
         self.store.unreachable = True
         self.assertEqual(self.gate.submit(1, "4913"), "unavailable")
+
+    def test_expired_flow_does_not_launder_attempts(self):
+        """Kontroller hukmi: urinishlar foydalanuvchiga tegishli, oqimga emas.
+
+        Hujum: 4 ta xato, `FLOW_TTL` (600s) jim o'tirish — oqim o'ladi va uni
+        qayta ochganda hisob ham nolga tushadi. `LOCK_SECONDS` (900s) `FLOW_TTL`dan
+        uzun bo'lgani uchun qulf hech qachon 5-xatoga yetmaydi va taxmin tezligi
+        ikki baravar ortadi. Hisob oqim eskirgach ham yashashi kerak.
+        """
+        self.gate.stage(1, last_auth=self.stale)
+        for _ in range(pingate.MAX_ATTEMPTS - 1):
+            self.assertEqual(self.gate.submit(1, "0000"), "wrong")
+        self.clock.advance(pingate.FLOW_TTL + 1)
+        # Oqim eskirdi — `stage` uni qayta ochadi, lekin hisob qolgan joyidan
+        self.assertEqual(self.gate.stage(1, last_auth=self.stale), "verify")
+        self.assertEqual(self.gate.attempts_left(1), 1,
+                         "oqim eskirgach ham xato urinishlar sanaladi")
+        self.assertEqual(self.gate.submit(1, "0000"), "locked")
+        self.assertEqual(self.gate.lock_left(1), pingate.LOCK_SECONDS)
+
+    def test_lock_drops_the_flow(self):
+        """`locked` shoxi oqimni ham yopadi.
+
+        Oqim qolganda qulf tugagan zahoti foydalanuvchi eski `verify` oqimiga
+        (unutilgan `asked` bayrog'i bilan) qaytardi — so'rov yangilanmas edi.
+        Faqat uzunlik solishtiriladi: oqimning o'zini taqqoslash xato xabarida
+        foydalanuvchi yozgan ochiq PIN'ni chop etardi.
+        """
+        self.gate.stage(1, last_auth=self.stale)
+        self.assertEqual(len(self.gate._flows), 1, "tekshiruv oqimi ochiq")
+        for _ in range(pingate.MAX_ATTEMPTS):
+            self.gate.submit(1, "0000")
+        self.assertEqual(len(self.gate._flows), 0, "qulf o'rnatilgach oqim yopiladi")
+
+    def test_admin_reset_clears_the_attempt_counter(self):
+        """`/pinreset` qulfni olib tashlaydi — hisob ham tozalanadi.
+
+        Aks holda admin qulfni ochgach ham 5-xato yozuvi qolardi va yangi
+        PIN'ning birinchi xatosi darhol yangi qulf o'rnatardi.
+        """
+        self.gate.stage(1, last_auth=self.stale)
+        for _ in range(pingate.MAX_ATTEMPTS - 1):
+            self.gate.submit(1, "0000")
+        self.assertEqual(self.gate.attempts_left(1), 1)
+        self.gate.reset(1)
+        self.assertEqual(self.gate.attempts_left(1), pingate.MAX_ATTEMPTS)
+        # Admin yangi PIN'ni qayta o'rnatgach ham birinchi xato qulf emas
+        self.store.set_pin(1, b"s" * 16, pingate.hash_pin("4913", b"s" * 16))
+        self.assertEqual(self.gate.stage(1, last_auth=self.stale), "verify")
+        self.assertEqual(self.gate.submit(1, "0000"), "wrong")
+        self.assertEqual(self.gate.lock_left(1), 0.0)
+
+    def test_verify_uses_a_constant_time_comparison(self):
+        """Spec talabi: `hmac.compare_digest`.
+
+        Mutatsiya (`==`) xatti-harakatni o'zgartirmaydi — uni shu yol bilan
+        ushlash mumkin emas, qolgan yagona himoya manbani tekshirish.
+
+        `assertTrue(... in ...)` ishlatiladi, `assertIn` emas: ikkinchisi yiqilganda
+        butun metod manbasini `%r not found in %r` ko'rinishida chop etadi. Manbada
+        hozircha PIN/hash yo'q, ammo xato xabarini minimal ushlash — bu suite'dagi
+        boshqa o'rinlarning qoidasi ham. To'liq nom tekshiriladi, shuning uchun
+        mahalliy `compare_digest = lambda a, b: a == b` almashtiruvi ham ushlanadi.
+        """
+        src = inspect.getsource(pingate.Gate._verify)
+        self.assertTrue("hmac.compare_digest" in src,
+                        "hash solishtirish vaqtga bog'liq bo'lmasin")
+
+
+class AttemptLedger(unittest.TestCase):
+    """Urinishlar hisobi — foydalanuvchiga tegishli, oqim holatidan mustaqil."""
+
+    def setUp(self):
+        self.clock = Clock()
+        self.store = FakeStore()
+        self.gate = pingate.Gate(self.store, clock=self.clock)
+        self.store.set_pin(1, b"s" * 16, pingate.hash_pin("4913", b"s" * 16))
+        self.stale = self.clock() - pingate.PIN_TTL - 1
+
+    def test_counter_window_equals_the_lock_window(self):
+        """Qoida: hisob `LOCK_SECONDS` davomida yashaydi va o'sha deraza o'tgach
+        (qulf bo'lmasa) noldan qayta boshlanadi. `FLOW_TTL` undan qisqa."""
+        self.gate.stage(1, last_auth=self.stale)
+        for _ in range(pingate.MAX_ATTEMPTS - 1):
+            self.assertEqual(self.gate.submit(1, "0000"), "wrong")
+        self.assertEqual(self.gate.attempts_left(1), 1)
+        # Oqim eskirgach ham hisob joyida (bu — asosiy hujum)
+        self.clock.advance(pingate.FLOW_TTL + 1)
+        self.assertEqual(self.gate.attempts_left(1), 1)
+        self.assertEqual(self.gate.stage(1, last_auth=self.stale), "verify")
+        self.assertEqual(self.gate.submit(1, "0000"), "locked")
+        # Hisob derazasi o'tgach qulf ham tugaydi: byudjet to'liq qaytadi
+        self.clock.advance(pingate.LOCK_SECONDS)
+        self.assertEqual(self.gate.lock_left(1), 0.0)
+        self.assertEqual(self.gate.attempts_left(1), pingate.MAX_ATTEMPTS)
+        self.assertEqual(self.gate.submit(1, "0000"), "wrong")
+
+    def test_correct_pin_refills_the_budget(self):
+        self.gate.stage(1, last_auth=self.stale)
+        self.gate.submit(1, "0000")
+        self.assertEqual(self.gate.attempts_left(1), pingate.MAX_ATTEMPTS - 1)
+        self.assertEqual(self.gate.submit(1, "4913"), "granted")
+        self.assertEqual(self.gate.attempts_left(1), pingate.MAX_ATTEMPTS)
+
+    def test_new_flow_after_wrong_guesses_keeps_the_debt(self):
+        """`/start` (cancel) yoki `newpin` qayta ochilgan oqim hisobni yumaydi."""
+        self.gate.stage(1, last_auth=self.stale)
+        for _ in range(pingate.MAX_ATTEMPTS - 2):
+            self.gate.submit(1, "0000")
+        self.assertEqual(self.gate.attempts_left(1), 2)
+        self.gate.cancel(1)                       # /start: oqim o'chdi, hisob qoldi
+        self.assertEqual(self.gate.attempts_left(1), 2)
+        self.assertEqual(self.gate.stage(1, last_auth=self.stale), "verify")
+        self.gate.submit(1, "0000")
+        self.assertEqual(self.gate.attempts_left(1), 1)
+        self.store.rows.clear()                   # admin PIN'ni o'chirdi: newpin yo'li
+        self.assertEqual(self.gate.submit(1, "0000"), "newpin")
+        self.assertEqual(self.gate.attempts_left(1), 1, "qayta o'rnatish hisobni yumaydi")
+
+    def test_lock_lives_across_a_second_flow(self):
+        self.gate.stage(1, last_auth=self.stale)
+        for _ in range(pingate.MAX_ATTEMPTS):
+            self.gate.submit(1, "0000")
+        self.clock.advance(pingate.LOCK_SECONDS - 1)
+        self.assertEqual(self.gate.stage(1, last_auth=self.stale), "locked")
+        self.assertGreater(self.gate.lock_left(1), 0.0)
+        self.assertEqual(self.gate.submit(1, "4913"), "locked")

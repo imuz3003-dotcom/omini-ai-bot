@@ -52,6 +52,9 @@ class Gate:
 
     Oqim holati xotirada (SQLite'da EMAS): u 2-3 daqiqalik o'tuvchi narsa va
     restart'da yo'qolsa PIN so'rov boshidan ketadi — ya'ni xavfsiz tomonga.
+    Xato urinishlarning hisobi esa oqimga BOG'LIQ EMAS — u foydalanuvchiga
+    tegishli (`self._attempts`) va oqim `FLOW_TTL`dan keyin o'lsa ham yashaydi,
+    aks holda 4 xato + jim kutish qulfni aylanib o'tgan bo'lardi.
     """
 
     def __init__(self, store=None, clock=time.time):
@@ -59,9 +62,34 @@ class Gate:
         self.clock = clock
         self._flows = {}
         self._locks = {}
+        self._attempts = {}
 
     def lock_left(self, user_id):
         return max(0.0, self._locks.get(user_id, 0.0) - self.clock())
+
+    def _wrong_attempts(self, user_id):
+        """Sanalgan xato urinishlar; oqim muddati tugashi uni yo'q qilmaydi.
+
+        Tiklanish qoidasi (lazily): qulf faol EMAS va hisobning o'z derazasi
+        (`LOCK_SECONDS`, har bir xatoda yangilanadi) o'tib bo'lgan — byudjet
+        qayta to'ladi. Qulf davomida hisob saqlanadi, shuning uchun 5-xato
+        har doim qulf bilan tugaydi.
+        """
+        rec = self._attempts.get(user_id)
+        if rec is None:
+            return 0
+        if self.lock_left(user_id) <= 0 and (self.clock() - rec["ts"]) >= LOCK_SECONDS:
+            self._attempts.pop(user_id, None)
+            return 0
+        return rec["n"]
+
+    def _note_wrong_attempt(self, user_id):
+        """Bir xato qo'shadi va jami sanalgan urinishlarni qaytaradi."""
+        self._wrong_attempts(user_id)  # eskirgan yozuvni tozalaydi
+        rec = self._attempts.setdefault(user_id, {"n": 0, "ts": self.clock()})
+        rec["n"] += 1
+        rec["ts"] = self.clock()
+        return rec["n"]
 
     def _flow(self, user_id):
         flow = self._flows.get(user_id)
@@ -82,7 +110,6 @@ class Gate:
         self._flows[user_id] = {
             "stage": "verify" if has else "set_1",
             "pin": None,
-            "attempts": 0,
             "asked": False,
             "ts": self.clock(),
         }
@@ -113,18 +140,15 @@ class Gate:
             flow["asked"] = True
 
     def cancel(self, user_id):
-        """/start: yarim qolgan so'rov bekor qilinadi (qulf esa saqlanadi)."""
+        """/start: yarim qolgan so'rov bekor qilinadi (qulf va urinishlar saqlanadi)."""
         self._flows.pop(user_id, None)
 
     def attempts_left(self, user_id):
-        flow = self._flow(user_id)
-        if flow is None:
-            return MAX_ATTEMPTS
-        return max(0, MAX_ATTEMPTS - flow["attempts"])
+        return max(0, MAX_ATTEMPTS - self._wrong_attempts(user_id))
 
     def _restart_set(self, user_id):
         """PIN o'chirilgan/mos kelmagan: oqim boshga, lekin so'rov ko'rsatilgan."""
-        self._flows[user_id] = {"stage": "set_1", "pin": None, "attempts": 0,
+        self._flows[user_id] = {"stage": "set_1", "pin": None,
                                 "asked": True, "ts": self.clock()}
 
     def begin_set(self, user_id):
@@ -166,6 +190,7 @@ class Gate:
         """Admin: PIN o'chiriladi, qulf va oqim bekor — keyingi kirishda yangi PIN."""
         self._flows.pop(user_id, None)
         self._locks.pop(user_id, None)
+        self._attempts.pop(user_id, None)
         if self.store is not None:
             self.store.clear(user_id)
 
@@ -180,10 +205,13 @@ class Gate:
             return "newpin"
         if hmac.compare_digest(hash_pin(pin, bytes(row["salt"])), bytes(row["pin_hash"])):
             self._flows.pop(user_id, None)
+            self._attempts.pop(user_id, None)
             return "granted"
-        flow["attempts"] += 1
+        # Hisob foydalanuvchida: oqim `FLOW_TTL`dan keyin o'lsa ham sanaladi,
+        # shuning uchun qulf 5-xatodan aniq chaqiriladi.
+        attempts = self._note_wrong_attempt(user_id)
         flow["ts"] = self.clock()
-        if flow["attempts"] >= MAX_ATTEMPTS:
+        if attempts >= MAX_ATTEMPTS:
             self._locks[user_id] = self.clock() + LOCK_SECONDS
             self._flows.pop(user_id, None)
             return "locked"
