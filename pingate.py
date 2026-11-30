@@ -6,6 +6,7 @@ shuning uchun ikkalasini ham taqlid obyektlar bilan sinash mumkin.
 """
 
 import hashlib
+import hmac
 import secrets
 import time
 
@@ -169,4 +170,21 @@ class Gate:
             self.store.clear(user_id)
 
     def _verify(self, user_id, flow, pin):
-        raise NotImplementedError
+        try:
+            row = self.store.get(user_id)
+        except PinUnavailable:
+            return "unavailable"
+        if row is None:
+            # Admin orada /pinreset qilgan: oqimni tiklashni so'raymiz
+            self._restart_set(user_id)
+            return "newpin"
+        if hmac.compare_digest(hash_pin(pin, bytes(row["salt"])), bytes(row["pin_hash"])):
+            self._flows.pop(user_id, None)
+            return "granted"
+        flow["attempts"] += 1
+        flow["ts"] = self.clock()
+        if flow["attempts"] >= MAX_ATTEMPTS:
+            self._locks[user_id] = self.clock() + LOCK_SECONDS
+            self._flows.pop(user_id, None)
+            return "locked"
+        return "wrong"

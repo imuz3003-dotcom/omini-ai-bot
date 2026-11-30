@@ -180,7 +180,8 @@ class SetFlow(unittest.TestCase):
         row = self.store.rows[1]
         self.assertEqual(len(row["salt"]), 16)
         self.assertEqual(row["pin_hash"], pingate.hash_pin("4913", row["salt"]))
-        self.assertNotIn(b"4913", row["pin_hash"])
+        # Xato xabarida hash chiqmasligi uchun `in` natijasi tekshiriladi
+        self.assertFalse(b"4913" in row["pin_hash"], "hash PIN raqamlarini saqlamaydi")
 
     def test_saved_flow_leaves_the_gate_open(self):
         self.gate.stage(1)
@@ -203,7 +204,8 @@ class SetFlow(unittest.TestCase):
         # Qayta urinish holati: oqim joyida, yarim yozuv yo'q — foydalanuvchi
         # shu tasdiqni qayta yozib olaadi (ikki kirishni boshdan emas).
         self.assertEqual(self.gate.stage(1), "repeat")
-        self.assertEqual(self.store.rows, {})
+        # Faqat uzunlik tekshiriladi: qatorlar chop etilsa salt/hash oshib ketardi
+        self.assertEqual(len(self.store.rows), 0, "unavailable bo'lganda yozuv qolmaydi")
 
     def test_begin_set_starts_the_flow_already_asked(self):
         self.gate.begin_set(2)
@@ -248,3 +250,59 @@ class SetFlow(unittest.TestCase):
         self.assertTrue(self.store.rows[1]["salt"] is salt, "qulf holatida salt o'zgarmaydi")
         self.assertTrue(self.store.rows[1]["pin_hash"] is pin_hash,
                         "qulf holatida hash o'zgarmaydi")
+
+
+class Verify(unittest.TestCase):
+    def setUp(self):
+        self.clock = Clock()
+        self.store = FakeStore()
+        self.gate = pingate.Gate(self.store, clock=self.clock)
+        self.store.set_pin(1, pingate.new_salt(), pingate.hash_pin("4913", b"s" * 16))
+        # salt har xil bo'lmasin: qayta yozamiz
+        self.store.rows[1] = {"salt": b"s" * 16,
+                              "pin_hash": pingate.hash_pin("4913", b"s" * 16),
+                              "pin_set_at": 1.0}
+        self.stale = self.clock() - pingate.PIN_TTL - 1
+
+    def test_correct_pin_grants_and_clears_flow(self):
+        self.assertEqual(self.gate.stage(1, last_auth=self.stale), "verify")
+        self.assertEqual(self.gate.submit(1, "4913"), "granted")
+        self.assertIsNone(self.gate.stage(1, last_auth=self.clock()))
+
+    def test_wrong_pin_counts_attempts_and_keeps_gate_closed(self):
+        self.gate.stage(1, last_auth=self.stale)
+        self.assertEqual(self.gate.submit(1, "0000"), "wrong")
+        self.assertEqual(self.gate.attempts_left(1), pingate.MAX_ATTEMPTS - 1)
+        self.assertEqual(self.gate.stage(1, last_auth=self.stale), "verify")
+
+    def test_fifth_wrong_pin_locks_for_fifteen_minutes(self):
+        self.gate.stage(1, last_auth=self.stale)
+        for _ in range(pingate.MAX_ATTEMPTS):
+            self.gate.submit(1, "0000")
+        self.assertEqual(self.gate.lock_left(1), pingate.LOCK_SECONDS)
+        self.assertEqual(self.gate.stage(1, last_auth=self.stale), "locked")
+
+    def test_locked_gate_never_reads_the_hash(self):
+        self.gate._locks[1] = self.clock() + 60
+        seen = []
+        real = self.store.get
+        self.store.get = lambda uid: seen.append(uid) or real(uid)
+        self.assertEqual(self.gate.submit(1, "4913"), "locked")
+        self.assertEqual(seen, [], "qulf davomida tekshiruv bo'lmasligi kerak")
+
+    def test_attempts_reset_after_success(self):
+        self.gate.stage(1, last_auth=self.stale)
+        self.gate.submit(1, "0000")
+        self.gate.submit(1, "4913")
+        self.assertEqual(self.gate.attempts_left(1), pingate.MAX_ATTEMPTS)
+
+    def test_pin_vanished_midway_asks_for_a_new_one(self):
+        self.gate.stage(1, last_auth=self.stale)
+        self.store.rows.clear()
+        self.assertEqual(self.gate.submit(1, "4913"), "newpin")
+        self.assertEqual(self.gate.stage(1, last_auth=self.stale), "set")
+
+    def test_postgres_down_during_verify_is_unavailable(self):
+        self.gate.stage(1, last_auth=self.stale)
+        self.store.unreachable = True
+        self.assertEqual(self.gate.submit(1, "4913"), "unavailable")
