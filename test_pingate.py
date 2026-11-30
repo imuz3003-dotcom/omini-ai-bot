@@ -12,6 +12,7 @@ import os
 import sys
 import threading
 import time
+import traceback
 import unittest
 from concurrent.futures import ThreadPoolExecutor
 
@@ -577,9 +578,13 @@ class PinStore(unittest.TestCase):
         self.assertIsInstance(row["pin_hash"], bytes)
 
     def test_failure_text_never_leaks_the_dsn_or_password(self):
-        for dsn in ("postgresql://pinbot:SuperSecret@ep-x.pooler.neon.tech/db",
-                    "host=ep-x dbname=d user=pinbot password=SuperSecret"):
-            with self.subTest(form=dsn.split("://")[0]):
+        # subTest yorligi doimiy bo'ladi: DSN'ning o'zini yozilsa unittest
+        # butun conninfo'ni (parol bilan) subTest nomidan chop etardi.
+        for form, dsn in (
+            ("uri", "postgresql://pinbot:SuperSecret@ep-x.pooler.neon.tech/db"),
+            ("kv", "host=ep-x dbname=d user=pinbot password=SuperSecret"),
+        ):
+            with self.subTest(form=form):
                 conn = LeakConnection("connection to ep-x failed: " + dsn)
                 store = pingate.PinStore(dsn, connector=lambda dsn: conn)
                 with self.assertRaises(pingate.PinUnavailable) as caught:
@@ -588,6 +593,87 @@ class PinStore(unittest.TestCase):
                 self.assertNotIn("SuperSecret", text)
                 self.assertNotIn(dsn, text)
                 self.assertIn("connection to ep-x failed", text, "asl sabab saqlanadi")
+
+    def test_quoted_conninfo_password_never_leaks(self):
+        # libpq xato matnida conninfo'ni QAVQSIZ qaytaradi: eski ajratgich
+        # (`replace("'", " ")` + `split("=")`) `password='...'`dan bo'sh satr
+        # olar, parol `_secrets`ga umuman kirmasdi.
+        dsn = "host=ep-x.pooler.neon.tech dbname=d user=pinbot password='FakePw123'"
+        conn = LeakConnection("connection failed: user=pinbot password=FakePw123")
+        store = pingate.PinStore(dsn, connector=lambda dsn: conn)
+        with self.assertRaises(pingate.PinUnavailable) as caught:
+            store.get(42)
+        text = str(caught.exception)
+        self.assertNotIn("FakePw123", text)
+        self.assertIn("connection failed", text, "sabab saqlanadi")
+
+    def test_percent_encoded_uri_password_redacted_in_both_forms(self):
+        # Parol URI'da kodlangan (`Fake%40Pw123`), xato matni uni decoded
+        # (`Fake@Pw123`) shaklda ham qaytarganida himoyalanishi kerak.
+        dsn = "postgresql://pinbot:Fake%40Pw123@ep-x.pooler.neon.tech/db"
+        conn = LeakConnection("auth failed for Fake@Pw123 / Fake%40Pw123")
+        store = pingate.PinStore(dsn, connector=lambda dsn: conn)
+        with self.assertRaises(pingate.PinUnavailable) as caught:
+            store.get(42)
+        text = str(caught.exception)
+        self.assertNotIn("Fake@Pw123", text)
+        self.assertNotIn("Fake%40Pw123", text)
+        self.assertIn("auth failed for", text, "sabab saqlanadi")
+
+    def test_raised_error_carries_no_exception_chain(self):
+        # Matn tozalandi-yu, lekin `from error` xom psycopg xatosini
+        # `__cause__`da saqlaydi: `logging.exception` / `exc_info=True`
+        # zanjirni chiqarib, `_reason` qizil ro'yxatini aylanib o'tadi.
+        for kind, prefix in (("cursor", "RuntimeError:"),
+                             ("connector", "ConnectionError:")):
+            with self.subTest(stage=kind):
+                if kind == "cursor":
+                    conn = LeakConnection("raw failure: password=FakePw123")
+                    store = pingate.PinStore(
+                        "host=ep-x dbname=d user=pinbot password='FakePw123'",
+                        connector=lambda dsn: conn)
+                else:
+                    store = pingate.PinStore(
+                        "dsn", connector=lambda dsn: FakeConnection(broken=True))
+                with self.assertRaises(pingate.PinUnavailable) as caught:
+                    store.get(42)
+                error = caught.exception
+                self.assertIsNone(error.__cause__)
+                self.assertTrue(error.__suppress_context__)
+                rendered = "".join(traceback.format_exception(
+                    type(error), error, error.__traceback__))
+                # Zanjir rendering'da ikkinchi bo'lim bo'lmasligi kerak:
+                # yagona Traceback sarlavhasi — PinUnavailable'ning o'zi,
+                # parol esa hech bir qismda uchramaydi.
+                self.assertLessEqual(
+                    rendered.count("Traceback (most recent call last):"), 1)
+                self.assertNotIn("During handling", rendered)
+                self.assertNotIn("FakePw123", rendered)
+                # Debuggability: matn asl xato turini saqlaydi (zanjirsiz).
+                self.assertTrue(str(error).startswith(prefix), kind)
+
+    def test_garbage_row_becomes_pin_unavailable(self):
+        # `bytes(row[0])` `_run` himoyasidan tashqarida bo'lsa, NULL/ma'u
+        # qator `Gate`ning `except PinUnavailable`iga kirmaydigan TypeError
+        # bo'lib chiqadi — "har qanday saqlash xatosi PinUnavailable"
+        # kontrakty buziladi.
+        for tag, row in (("null", (None, None)), ("text", ("junk", None)),
+                         ("opaque", object())):
+            with self.subTest(row=tag):
+                conn = FakeConnection(row=row)
+                store = pingate.PinStore("dsn", connector=lambda dsn: conn)
+                with self.assertRaises(pingate.PinUnavailable):
+                    store.get(42)
+
+    def test_psycopg_connect_bounds_statements_and_keeps_timeouts(self):
+        # Qulf butun tarmoq urinishi ustida ushlanadi: teshik socket barcha
+        # PIN amallarini kutdirib, default executor thread'larini shimab
+        # ketmasligi uchun so'rov vaqtiga chegara qo'yilgan.
+        src = inspect.getsource(pingate.PinStore._psycopg_connect)
+        self.assertTrue('options="-c statement_timeout=5000"' in src,
+                        "so'rov vaqtiga chegara bo'lishi shart")
+        self.assertTrue("connect_timeout=8" in src)
+        self.assertTrue("autocommit=True" in src)
 
     def test_one_cached_connection_is_shared_serially_by_threads(self):
         # Task 7 `asyncio.to_thread` orqali chaqiradi: bitta ulanish ikki

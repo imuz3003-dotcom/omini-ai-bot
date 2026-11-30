@@ -8,8 +8,10 @@ shuning uchun ikkalasini ham taqlid obyektlar bilan sinash mumkin.
 import hashlib
 import hmac
 import secrets
+import shlex
 import threading
 import time
+import urllib.parse
 
 PIN_LENGTH = 4
 PBKDF2_ROUNDS = 200_000
@@ -219,19 +221,35 @@ class Gate:
         return "wrong"
 
 
-def _dsn_password(dsn):
-    """DSN'dagi parolni alohida ajratadi: xato matni satrning o'zini qaytarsa
-    ham, u log'ga chiqmasligi kerak."""
+def _dsn_passwords(dsn):
+    """DSN'dagi parol nomzodlari (bo'shlar chiqariladi, takrorlar ketadi).
+
+    Ikkala yozuv shakli: URI (`postgres://user:PW@host/db`) — percent-encoded
+    PW uchun ENCODED va DECODED shakl birga qaytariladi, chunki xato matni
+    ikkalasini ham qaytishi mumkin; keyword/value (`password='PW'`) — qavslar
+    `shlex` bilan ochiladi, aks holda `password='PW'`dan bo'sh satr qoladi va
+    parol ro'yxatga umuman kirmaydi (libpq xato matnida uni qavqsiz qaytaradi).
+    """
+    found = []
     _scheme, sep, rest = dsn.partition("://")
     if sep:
         creds, at, _host = rest.partition("@")
         if at:
             _user, colon, password = creds.partition(":")
-            return password if colon else ""
-    for token in dsn.replace("'", " ").split():
+            if colon and password:
+                found.append(password)
+                found.append(urllib.parse.unquote(password))
+        return found
+    try:
+        tokens = shlex.split(dsn)
+    except ValueError:  # muvozanatlanmagan qavsh: eskicha, oddiy ajratish
+        tokens = dsn.replace("'", " ").split()
+    for token in tokens:
         if token.lower().startswith("password="):
-            return token.split("=", 1)[1]
-    return ""
+            value = token.split("=", 1)[1]
+            if value:
+                found.append(value)
+    return found
 
 
 class PinStore:
@@ -248,12 +266,19 @@ class PinStore:
         self._connector = connector or self._psycopg_connect
         self._conn = None
         self._lock = threading.Lock()
-        self._secrets = [s for s in (dsn, _dsn_password(dsn)) if s]
+        # Tartib muhim: avval butun DSN, keyin parol shakllari — `_reason`
+        # shu tartibda almashtiradi, aks holda qismiy moslash qolishi mumkin.
+        self._secrets = list(
+            dict.fromkeys(s for s in [dsn] + _dsn_passwords(dsn) if s))
 
     @staticmethod
     def _psycopg_connect(dsn):
         import psycopg
-        return psycopg.connect(dsn, autocommit=True, connect_timeout=8)
+        # `statement_timeout`: qulf butun tarmoq urinishi ustida ushlanadi —
+        # qor teshgan socket barcha PIN amallarini cheksiz kutdirib,
+        # default-executor thread'larini shimab ketmasligi uchun chegara.
+        return psycopg.connect(dsn, autocommit=True, connect_timeout=8,
+                               options="-c statement_timeout=5000")
 
     def _connection(self):
         if self._conn is None:
@@ -267,7 +292,7 @@ class PinStore:
             text = text.replace(secret, "***")
         return text
 
-    def _run(self, sql, params=(), fetch=None):
+    def _run(self, sql, params=(), fetch=None, convert=None):
         with self._lock:
             conn = None
             try:
@@ -275,7 +300,10 @@ class PinStore:
                 with conn.cursor() as cur:
                     cur.execute(sql, params)
                     if fetch == "one":
-                        return cur.fetchone()
+                        row = cur.fetchone()
+                        # `convert` himoyali blok ICHIDA chaqiriladi: NULL/ma'u
+                        # qatorning TypeError'i ham PinUnavailable bo'ladi.
+                        return row if convert is None else convert(row)
                 return None
             except Exception as error:
                 self._conn = None
@@ -284,7 +312,11 @@ class PinStore:
                         conn.close()
                     except Exception:
                         pass
-                raise PinUnavailable(self._reason(error)) from error
+                # `from None`: zanjir saqlansa (`__cause__`), handler
+                # `logging.exception` xom psycopg xatosini (DSN/parol bilan)
+                # chiqarib, `_reason` qizil ro'yxatini aylanib o'tardi.
+                # `_reason` asl xato turini matnga ko'madi — debuggability qoladi.
+                raise PinUnavailable(self._reason(error)) from None
 
     def register(self):
         self._run(
@@ -298,12 +330,15 @@ class PinStore:
             """
         )
 
-    def get(self, user_id):
-        row = self._run("SELECT salt, pin_hash FROM user_pin WHERE user_id=%s",
-                        (int(user_id),), fetch="one")
+    @staticmethod
+    def _to_row(row):
         if row is None:
             return None
         return {"salt": bytes(row[0]), "pin_hash": bytes(row[1])}
+
+    def get(self, user_id):
+        return self._run("SELECT salt, pin_hash FROM user_pin WHERE user_id=%s",
+                         (int(user_id),), fetch="one", convert=self._to_row)
 
     def set_pin(self, user_id, salt, pin_hash):
         self._run(
