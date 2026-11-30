@@ -114,3 +114,56 @@ class Gate:
     def cancel(self, user_id):
         """/start: yarim qolgan so'rov bekor qilinadi (qulf esa saqlanadi)."""
         self._flows.pop(user_id, None)
+
+    def attempts_left(self, user_id):
+        flow = self._flow(user_id)
+        if flow is None:
+            return MAX_ATTEMPTS
+        return max(0, MAX_ATTEMPTS - flow["attempts"])
+
+    def _restart_set(self, user_id):
+        """PIN o'chirilgan/mos kelmagan: oqim boshga, lekin so'rov ko'rsatilgan."""
+        self._flows[user_id] = {"stage": "set_1", "pin": None, "attempts": 0,
+                                "asked": True, "ts": self.clock()}
+
+    def begin_set(self, user_id):
+        """/pin: foydalanuvchi allaqachon ochiq — so'rov yuborilmaydi, darhol kutiladi."""
+        self._restart_set(user_id)
+
+    def submit(self, user_id, raw):
+        """PIN oqimidagi yozuvni qayta ishlaydi. Matn/handlersiz: natija kaliti qaytadi."""
+        if self.lock_left(user_id) > 0:
+            return "locked"
+        pin = normalize(raw)
+        if pin is None:
+            return "invalid"
+        flow = self._flow(user_id)
+        if flow is None:
+            flow = self._open_flow(user_id)
+        if flow["stage"] == "set_1":
+            flow["pin"] = pin
+            flow["stage"] = "set_2"
+            flow["ts"] = self.clock()
+            return "set"
+        if flow["stage"] == "set_2":
+            if flow["pin"] != pin:
+                self._restart_set(user_id)
+                return "repeat"
+            salt = new_salt()
+            try:
+                self.store.set_pin(user_id, salt, hash_pin(pin, salt))
+            except PinUnavailable:
+                return "unavailable"
+            self._flows.pop(user_id, None)
+            return "saved"
+        return self._verify(user_id, flow, pin)
+
+    def reset(self, user_id):
+        """Admin: PIN o'chiriladi, qulf va oqim bekor — keyingi kirishda yangi PIN."""
+        self._flows.pop(user_id, None)
+        self._locks.pop(user_id, None)
+        if self.store is not None:
+            self.store.clear(user_id)
+
+    def _verify(self, user_id, flow, pin):
+        raise NotImplementedError

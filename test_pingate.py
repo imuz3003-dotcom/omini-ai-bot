@@ -133,6 +133,7 @@ class Stage(unittest.TestCase):
 
     def test_expired_flow_starts_over(self):
         self.assertEqual(self.gate.stage(1), "set")
+        self.gate.mark_prompted(1)
         self.clock.advance(pingate.FLOW_TTL + 1)
         # bosqich qayta ochiladi — oqim eskirgach `stage` uni yangidan yaratadi
         self.assertEqual(self.gate.stage(1), "set")
@@ -150,3 +151,67 @@ class Stage(unittest.TestCase):
         self.gate.cancel(1)
         self.assertEqual(self.gate.lock_left(1), 60.0)
         self.assertEqual(self.gate.stage(1), "locked")
+
+
+class SetFlow(unittest.TestCase):
+    def setUp(self):
+        self.clock = Clock()
+        self.store = FakeStore()
+        self.gate = pingate.Gate(self.store, clock=self.clock)
+
+    def test_first_pin_is_accepted_then_asks_confirmation(self):
+        self.gate.stage(1)
+        self.assertEqual(self.gate.submit(1, "4913"), "set")
+        self.assertEqual(self.store.rows, {}, "tasdiqdan oldin saqlanmasligi kerak")
+        self.assertEqual(self.gate.stage(1), "repeat")
+
+    def test_mismatched_confirmation_is_not_saved_and_starts_over(self):
+        self.gate.stage(1)
+        self.gate.submit(1, "4913")
+        self.assertEqual(self.gate.submit(1, "7777"), "repeat")
+        self.assertEqual(self.store.rows, {})
+        self.assertEqual(self.gate.stage(1), "set")
+        self.assertFalse(self.gate.prompt_pending(1), "foydalanuvchi yangi kod yozishi mumkin")
+
+    def test_matching_confirmation_is_saved(self):
+        self.gate.stage(1)
+        self.gate.submit(1, "4913")
+        self.assertEqual(self.gate.submit(1, "4913"), "saved")
+        row = self.store.rows[1]
+        self.assertEqual(len(row["salt"]), 16)
+        self.assertEqual(row["pin_hash"], pingate.hash_pin("4913", row["salt"]))
+        self.assertNotIn(b"4913", row["pin_hash"])
+
+    def test_saved_flow_leaves_the_gate_open(self):
+        self.gate.stage(1)
+        self.gate.submit(1, "4913")
+        self.gate.submit(1, "4913")
+        self.assertIsNone(self.gate.stage(1, last_auth=self.clock()))
+
+    def test_invalid_text_does_not_touch_the_store(self):
+        self.gate.stage(1)
+        self.assertEqual(self.gate.submit(1, "abcd"), "invalid")
+        self.assertEqual(self.gate.submit(1, "12"), "invalid")
+        self.assertEqual(self.store.rows, {})
+        self.assertEqual(self.gate.stage(1), "set")
+
+    def test_postgres_down_while_saving_reports_unavailable(self):
+        self.gate.stage(1)
+        self.gate.submit(1, "4913")
+        self.store.unreachable = True
+        self.assertEqual(self.gate.submit(1, "4913"), "unavailable")
+
+    def test_begin_set_starts_the_flow_already_asked(self):
+        self.gate.begin_set(2)
+        self.assertEqual(self.gate.stage(2, last_auth=self.clock()), "set")
+        self.assertFalse(self.gate.prompt_pending(2))
+
+    def test_reset_removes_pin_lock_and_flow(self):
+        self.gate.stage(1)
+        self.gate.submit(1, "4913")
+        self.gate.submit(1, "4913")
+        self.gate._locks[1] = self.clock() + 100
+        self.gate.reset(1)
+        self.assertEqual(self.store.rows, {})
+        self.assertEqual(self.gate.lock_left(1), 0.0)
+        self.assertEqual(self.gate.attempts_left(1), pingate.MAX_ATTEMPTS)
