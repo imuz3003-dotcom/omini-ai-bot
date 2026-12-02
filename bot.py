@@ -528,6 +528,77 @@ async def preflight(message) -> bool:
     return True
 
 
+PIN_PROMPTS = {
+    "set": ("🔐 <b>PIN-kod o'rnatish</b>\n\n"
+            "Botdan foydalanish uchun 4 raqamli PIN tanlang. Uni eslab qoling yoki "
+            "yozib qo'ying — keyingi safar shu kod so'raladi."),
+    "repeat": "🔁 <b>Tasdiqlang</b>\n\nTanlagan PIN'ingizni yana bir marta yozing.",
+    "verify": "🔐 <b>PIN-kod</b>\n\nDavom etish uchun 4 raqamli PIN'ingizni yozing.",
+}
+
+
+async def pin_flow_reply(event, user_id, outcome, forced):
+    """`pingate.Gate.submit()` natijasini foydalanuvchi matniga aylantiradi."""
+    if outcome == "saved":
+        return await notify(event, "✅ PIN o'rnatildi! Xohlagan savolingizni yozing 👇",
+                            markup=main_keyboard())
+    if outcome == "granted":
+        # Xabar gate'da yutilgani uchun menyu shu yerda qayta ko'rsatiladi —
+        # aks holda /start oqimidan keyin foydalanuvchi tugmasiz qolardi.
+        return await notify(event, "✅ Tasdiqlandi — davom eting 👇",
+                            markup=main_keyboard())
+    if outcome == "set":
+        return await notify(event, PIN_PROMPTS["repeat"])
+    if outcome == "repeat":
+        return await notify(event, "🔁 Raqamlar mos kelmadi.\n\n" + PIN_PROMPTS["set"])
+    if outcome == "newpin":
+        return await notify(event, "🔓 PIN o'chirilgan.\n\n" + PIN_PROMPTS["set"])
+    if outcome == "invalid":
+        return await notify(event, "⚠️ PIN — faqat 4 ta raqamdan iborat.")
+    if outcome == "wrong":
+        return await notify(event, f"❌ Noto'g'ri PIN. Yana <b>{PIN_GATE.attempts_left(user_id)}</b> "
+                                   "marta urinasiz.")
+    if outcome == "locked":
+        return await notify(event, "⛔ PIN 5 marta xato kirildi — "
+                                   f"<b>{core.human_span(PIN_GATE.lock_left(user_id))}</b> kuting.")
+    return await notify(event, "🔒 Vaqtinchalik xavfsizlik xatosi. 1 daqiqadan so'ng "
+                               "qayta urinib ko'ring.")
+
+
+@dp.message.outer_middleware()
+async def pin_guard_middleware(handler, event, data):
+    """PIN gate — shaxsiy chatdagi BARCHA xabarlar uchun old to'siq.
+    Middleware tanlandi: `F.text` catch-all handleri keyin qo'shilgan buyruqlarni
+    yutadi, shuning uchun raqamli yozuv AI suhbatiga emas, shu yerga tushishi kerak."""
+    user = event.from_user
+    if event.chat.type != "private" or user is None:
+        return await handler(event, data)
+    user_id = user.id
+    text = event.text or ""
+    if is_admin(user_id) and text.startswith("/pinreset"):
+        return await handler(event, data)   # qulf/oqim admini tiklashdan chetlashtirmasin
+    core.store.touch_user(user_id, username=user.username, first_name=user.first_name)
+    forced = text.startswith("/start")
+    if forced:
+        PIN_GATE.cancel(user_id)
+    stage = await asyncio.to_thread(PIN_GATE.stage, user_id,
+                                   core.store.prefs(user_id).get("pin_auth_at"), forced)
+    if stage is None:
+        return await handler(event, data)
+    if stage == "locked":
+        return await notify(event, "⛔ PIN qulflangan. Yana <b>"
+                                   f"{core.human_span(PIN_GATE.lock_left(user_id))}</b> kuting.")
+    if PIN_GATE.prompt_pending(user_id):
+        PIN_GATE.mark_prompted(user_id)
+        return await notify(event, PIN_PROMPTS[stage])
+    if not text.strip():
+        return await notify(event, PIN_PROMPTS[stage])
+    outcome = await asyncio.to_thread(PIN_GATE.submit, user_id, text)
+    if outcome in ("saved", "granted"):
+        core.store.set_pref(user_id, "pin_auth_at", time.time())
+    return await pin_flow_reply(event, user_id, outcome, forced)
+
+
 @dp.message.outer_middleware()
 async def message_ban_guard(handler, event, data):
     """Blok — xabarning BARCHA turlari uchun umumiy to'siq.
