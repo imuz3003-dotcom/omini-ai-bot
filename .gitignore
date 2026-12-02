@@ -10,3 +10,7 @@ build/
 dist/
 *.spec
 *.exe
+
+# SDD: izolyatsiyalangan ish daraxti va jarayon fayllari (commit qilinmaydi)
+.worktrees/
+.superpowers/
