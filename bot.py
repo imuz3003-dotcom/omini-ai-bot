@@ -24,6 +24,7 @@ from aiohttp import web
 
 import botcore as core
 import devicehub
+import pingate
 import webhook
 
 bot = Bot(token=core.BOT_TOKEN)
@@ -37,6 +38,30 @@ BOT_URL = "https://t.me/"
 if not core.DEVICE_SECRET:
     logging.warning("DEVICE_SECRET o'rnatilmagan — qurilma pairingi deploy'dan keyin buziladi.")
 HUB = devicehub.DeviceHub(core.DEVICE_SECRET or secrets.token_hex(32))
+
+
+def build_pin_gate(dsn):
+    """`DATABASE_URL` bo'lmasa store None — gate o'chiq, bot eski xulqda yuradi."""
+    return pingate.Gate(pingate.PinStore(dsn) if dsn else None)
+
+
+PIN_GATE = build_pin_gate(core.PIN_DB_URL)
+if not core.PIN_DB_URL:
+    logging.warning("PIN gate o'chiq: DATABASE_URL sozlanmagan.")
+
+
+async def pin_bootstrap():
+    """`user_pin` jadvalini tayyorlaydi. Postgresga yetib bo'lmasa javob
+    False — bot yiqilmasligi kerak (Render protsess chiqsa o'ldiradi)."""
+    if PIN_GATE.store is None:
+        return False
+    try:
+        await asyncio.to_thread(PIN_GATE.store.register)
+        return True
+    except Exception as error:
+        logging.getLogger("pin").warning("PIN gate vaqtincha ishlamayapti (Postgres): %s", error)
+        return False
+
 
 pending_action: dict = {}
 last_image: dict = {}
@@ -2440,6 +2465,8 @@ async def main():
         await setup_menus()
     except TelegramAPIError as error:
         logging.warning("Menyu buyruqlari o'rnatilmadi: %s", error)
+    if not await pin_bootstrap():
+        logging.warning("PIN gate holati tekshirilmadi yoki o'chiq.")
     print(">> omini AI bot ishga tushdi!")
     await start_web_server()
     await start_updates()

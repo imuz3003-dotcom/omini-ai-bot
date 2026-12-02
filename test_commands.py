@@ -37,6 +37,7 @@ if hasattr(sys.stdout, "reconfigure"):
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import bot as app  # noqa: E402
 import devicehub  # noqa: E402
+import pingate  # noqa: E402
 from aiogram import types  # noqa: E402
 from aiogram.exceptions import TelegramBadRequest  # noqa: E402
 
@@ -983,6 +984,39 @@ class Transport(unittest.IsolatedAsyncioTestCase):
 
         self.assertTrue(through_webhook, "webhook orqali kelgan /help javobsiz qoldi")
         self.assertEqual(through_webhook, through_polling)
+
+
+class PinWiring(unittest.IsolatedAsyncioTestCase):
+    """Gate bo'lib-boot'ga ulanishi: Postgres bo'lmasa bot ESCA ishlashi kerak."""
+
+    def setUp(self):
+        self.session = FakeSession()
+        app.bot.session = self.session
+        self._gate = app.PIN_GATE
+
+    def tearDown(self):
+        app.PIN_GATE = self._gate
+
+    def test_gate_disabled_without_database_url(self):
+        self.assertIsNone(app.build_pin_gate("").store)
+
+    def test_gate_enabled_builds_a_store(self):
+        self.assertIsNotNone(app.build_pin_gate("postgresql://sinov/qator").store)
+
+    async def test_bootstrap_is_quiet_when_gate_off(self):
+        app.PIN_GATE = app.build_pin_gate("")
+        self.assertFalse(await app.pin_bootstrap())
+
+    async def test_bootstrap_survives_postgres_being_down(self):
+        """Boot'da Postgres yo'q bo'lsa protsess o'lmasligi kerak — Render
+        «Application exited early» bilan uni tushirib qo'yadi."""
+        class Broken:
+            def register(self):
+                raise OSError("Postgres yo'q")
+
+        app.PIN_GATE = pingate.Gate(Broken())
+        with self.assertLogs("pin", level="WARNING"):
+            self.assertFalse(await app.pin_bootstrap())
 
 
 if __name__ == "__main__":
