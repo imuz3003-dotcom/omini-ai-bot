@@ -537,7 +537,7 @@ PIN_PROMPTS = {
 }
 
 
-async def pin_flow_reply(event, user_id, outcome, forced):
+async def pin_flow_reply(event, user_id, outcome):
     """`pingate.Gate.submit()` natijasini foydalanuvchi matniga aylantiradi."""
     if outcome == "saved":
         return await notify(event, "✅ PIN o'rnatildi! Xohlagan savolingizni yozing 👇",
@@ -600,7 +600,7 @@ async def pin_guard_middleware(handler, event, data):
     outcome = await asyncio.to_thread(PIN_GATE.submit, user_id, text)
     if outcome in ("saved", "granted"):
         core.store.set_pref(user_id, "pin_auth_at", time.time())
-    return await pin_flow_reply(event, user_id, outcome, forced)
+    return await pin_flow_reply(event, user_id, outcome)
 
 
 @dp.message.outer_middleware()
@@ -636,7 +636,12 @@ async def pin_guard_callback_middleware(handler, event, data):
     """Tugmalar ham preflight'dan o'tmaydi — gate yopiq bo'lsa ular ham yopiq."""
     user = event.from_user
     chat_type = getattr(getattr(event, "message", None), "chat", None)
-    if user is None or (chat_type is not None and chat_type.type != "private"):
+    # Fail-closed: `event.message` yo'q callback shaxsiy chat deb qaraladi va
+    # gate'lanadi; o'tkazib yuborish faqat chat aniq mavjud VA private bo'lmaganida.
+    # `getattr(..., "type", "private")`: chat modeli maydoni bo'lmasa ham xato
+    # emas — shaxsiy hisoblanadi.
+    if user is None or (chat_type is not None
+                        and getattr(chat_type, "type", "private") != "private"):
         return await handler(event, data)
     stage = await asyncio.to_thread(PIN_GATE.stage, user.id,
                                    core.store.prefs(user.id).get("pin_auth_at"))
@@ -1565,7 +1570,8 @@ async def cmd_pin(message: types.Message):
         return await notify(message, "🔓 PIN gate hozir o'chiq — almashtiriladigan kod yo'q.")
     user_id = message.from_user.id
     try:
-        PIN_GATE.reset(user_id)
+        # Postgres so'rovi async handler'ni bloklamasligi uchun thread'da.
+        await asyncio.to_thread(PIN_GATE.reset, user_id)
     except pingate.PinUnavailable:
         return await notify(message, "🔒 Vaqtinchalik xavfsizlik xatosi. 1 daqiqadan so'ng "
                                      "qayta urinib ko'ring.")
@@ -1583,12 +1589,14 @@ async def cmd_pinreset(message: types.Message, command: CommandObject = None):
     if PIN_GATE.store is None:
         return await notify(message, "🔓 PIN gate o'chiq — hech narsa tiklanmaydi.")
     arg = (command.args or "").strip() if command else ""
-    if not arg.isdigit():
+    # `isascii()` shart: "１２３".isdigit() True va int() uni 123'ga aylantiradi —
+    # keng maydonli raqamlar boshqa foydalanuvchining PIN'ini tiklashi mumkin.
+    if not (arg.isascii() and arg.isdigit()):
         return await notify(message, "Ko'rinishi: <code>/pinreset 123456789</code> "
                                      "(ID ro'yxati: <code>/users</code>)")
     target = int(arg)
     try:
-        PIN_GATE.reset(target)
+        await asyncio.to_thread(PIN_GATE.reset, target)
     except pingate.PinUnavailable:
         # O'chirish bajarilmadi — `pin_auth_at`ga tegmaymiz, aks holda qismiy
         # muvaffaqiyat foydalanuvchini PIN'siz ochiq qoldirardi.

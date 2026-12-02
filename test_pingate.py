@@ -167,14 +167,14 @@ class SetFlow(unittest.TestCase):
     def test_first_pin_is_accepted_then_asks_confirmation(self):
         self.gate.stage(1)
         self.assertEqual(self.gate.submit(1, "4913"), "set")
-        self.assertEqual(self.store.rows, {}, "tasdiqdan oldin saqlanmasligi kerak")
+        self.assertEqual(len(self.store.rows), 0, "tasdiqdan oldin saqlanmasligi kerak")
         self.assertEqual(self.gate.stage(1), "repeat")
 
     def test_mismatched_confirmation_is_not_saved_and_starts_over(self):
         self.gate.stage(1)
         self.gate.submit(1, "4913")
         self.assertEqual(self.gate.submit(1, "7777"), "repeat")
-        self.assertEqual(self.store.rows, {})
+        self.assertEqual(len(self.store.rows), 0)
         self.assertEqual(self.gate.stage(1), "set")
         self.assertFalse(self.gate.prompt_pending(1), "foydalanuvchi yangi kod yozishi mumkin")
 
@@ -198,7 +198,7 @@ class SetFlow(unittest.TestCase):
         self.gate.stage(1)
         self.assertEqual(self.gate.submit(1, "abcd"), "invalid")
         self.assertEqual(self.gate.submit(1, "12"), "invalid")
-        self.assertEqual(self.store.rows, {})
+        self.assertEqual(len(self.store.rows), 0)
         self.assertEqual(self.gate.stage(1), "set")
 
     def test_postgres_down_while_saving_reports_unavailable(self):
@@ -223,7 +223,7 @@ class SetFlow(unittest.TestCase):
         self.gate.submit(1, "4913")
         self.gate._locks[1] = self.clock() + 100
         self.gate.reset(1)
-        self.assertEqual(self.store.rows, {})
+        self.assertEqual(len(self.store.rows), 0)
         self.assertEqual(self.gate.lock_left(1), 0.0)
         self.assertEqual(self.gate.attempts_left(1), pingate.MAX_ATTEMPTS)
 
@@ -369,6 +369,24 @@ class Verify(unittest.TestCase):
         self.assertEqual(self.gate.stage(1, last_auth=self.stale), "verify")
         self.assertEqual(self.gate.submit(1, "0000"), "wrong")
         self.assertEqual(self.gate.lock_left(1), 0.0)
+
+    def test_reset_failure_keeps_lock_and_attempts(self):
+        """A1 (deferred fix): `store.clear` ishlamasa qulf va hisob qolishi shart.
+
+        Eski tartibda `reset` avval `_locks`/`_attempts`ni pop qilardi — Postgres
+        o'lik paytdagi `/pinreset` qatorni o'chira olmasligiicha qulfni jimina
+        ko'tarib, PIN taxmin byudjetini ham nollardi (fail-open).
+        """
+        self.gate.stage(1, last_auth=self.stale)
+        for _ in range(pingate.MAX_ATTEMPTS):
+            self.gate.submit(1, "0000")
+        self.assertEqual(self.gate.lock_left(1), pingate.LOCK_SECONDS)
+        self.store.unreachable = True
+        with self.assertRaises(pingate.PinUnavailable):
+            self.gate.reset(1)
+        self.assertGreater(self.gate.lock_left(1), 0.0, "clear o'lsa qulf qoladi")
+        self.assertEqual(self.gate.stage(1, last_auth=self.stale), "locked")
+        self.assertEqual(self.gate.attempts_left(1), 0, "hisob ham o'chmaydi")
 
     def test_verify_uses_a_constant_time_comparison(self):
         """Spec talabi: `hmac.compare_digest`.

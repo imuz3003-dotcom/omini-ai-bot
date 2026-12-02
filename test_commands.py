@@ -1137,7 +1137,7 @@ class PinGate(unittest.IsolatedAsyncioTestCase):
         self.session.calls.clear()
         await self.typed("4913")             # 3) saqlanadi
         self.assertIn("PIN o'rnatildi", self.replies())
-        self.assertIn(USER, self.store.rows)
+        self.assertIn(USER, list(self.store.rows))
         self.session.calls.clear()
         self.ai_calls.clear()
         await self.typed("keyingi xabar")
@@ -1149,7 +1149,7 @@ class PinGate(unittest.IsolatedAsyncioTestCase):
         self.session.calls.clear()
         await self.typed("7777")
         self.assertIn("mos kelmadi", self.replies())
-        self.assertEqual(self.store.rows.get(USER), None)
+        self.assertNotIn(USER, list(self.store.rows))
 
     async def test_start_reopens_the_prompt_even_inside_ttl(self):
         await self.open_session()
@@ -1196,7 +1196,7 @@ class PinGate(unittest.IsolatedAsyncioTestCase):
         self.session.calls.clear()
         await self.typed("/pin")
         self.assertIn("Eski PIN o'chirildi", self.replies())
-        self.assertNotIn(USER, self.store.rows)
+        self.assertNotIn(USER, list(self.store.rows))
         self.assertFalse(app.PIN_GATE.prompt_pending(USER))
         self.session.calls.clear()
         await self.typed("8123")
@@ -1226,7 +1226,7 @@ class PinGate(unittest.IsolatedAsyncioTestCase):
         app.core.store.set_pref(USER, "pin_auth_at", time.time())
         await self.typed(f"/pinreset {USER}", user_id=app.ADMIN_ID, chat_id=app.ADMIN_ID)
         self.assertEqual(app.core.store.prefs(USER).get("pin_auth_at"), 0)
-        self.assertNotIn(USER, self.store.rows)
+        self.assertNotIn(USER, list(self.store.rows))
 
     async def test_admin_pinreset_works_while_locked(self):
         self.store.rows[USER] = {"salt": b"s" * 16,
@@ -1235,7 +1235,7 @@ class PinGate(unittest.IsolatedAsyncioTestCase):
         self.session.calls.clear()
         await self.typed(f"/pinreset {USER}", user_id=app.ADMIN_ID, chat_id=app.ADMIN_ID)
         self.assertIn("PIN o'chirildi", self.replies(app.ADMIN_ID))
-        self.assertNotIn(USER, self.store.rows)
+        self.assertNotIn(USER, list(self.store.rows))
 
     async def test_pinreset_reports_transient_error_when_store_down(self):
         """Ruling 1: Postgres yiqilsa `Gate.reset` PinUnavailable ko'taradi. Admin
@@ -1250,6 +1250,14 @@ class PinGate(unittest.IsolatedAsyncioTestCase):
         self.assertIn("Vaqtinchalik xavfsizlik xatosi", self.replies(app.ADMIN_ID))
         self.assertNotEqual(app.core.store.prefs(USER).get("pin_auth_at"), 0)
 
+    async def test_pinreset_rejects_non_ascii_digits(self):
+        """A2 (deferred fix): "１２３".isdigit() True va int() uni 123'ga aylantiradi —
+        keng maydonli raqamlar yozilsa format javobi qaytishi kerak, tiklash emas."""
+        self.session.calls.clear()
+        await self.typed("/pinreset １２３", user_id=app.ADMIN_ID, chat_id=app.ADMIN_ID)
+        self.assertIn("/pinreset 123456789", self.replies(app.ADMIN_ID))
+        self.assertNotIn("o'chirildi", self.replies(app.ADMIN_ID))
+
     async def test_pinreset_prefix_still_gated_while_locked(self):
         """Ruling 2: `/pinresetx` admin qulflangan holda gate'dan o'tib, noma'lum
         buyruq javobiga chiqmasligi kerak — xulqni sizdiradi. Darhol qulf javobi."""
@@ -1263,6 +1271,19 @@ class PinGate(unittest.IsolatedAsyncioTestCase):
 
     async def test_button_is_blocked_until_pin_is_set(self):
         await self.clicked("btn_help")
+        self.assertIn("PIN", " ".join(self.alerts()))
+        self.assertEqual(self.session.texts(), [], "handler ishlamasligi kerak")
+
+    async def test_callback_without_message_is_still_gated(self):
+        """A3 (deferred fix): `event.message` yo'q callback ham gate'lanishi kerak.
+
+        Hozir inline rejim yo'q — bu shox o'lik kod edi, lekin fail-open holida
+        qolganda kelajakdagi har qanday message-siz callback gate'ni aylanib
+        o'tardi. Xavfsiz yo'l: chatni bo'lmagani — shaxsiy deb qaraladi."""
+        payload = callback_of("btn_help", user_id=USER)
+        payload["callback_query"].pop("message")
+        await app.dp.feed_update(app.bot, types.Update.model_validate(
+            payload, context={"bot": app.bot}))
         self.assertIn("PIN", " ".join(self.alerts()))
         self.assertEqual(self.session.texts(), [], "handler ishlamasligi kerak")
 

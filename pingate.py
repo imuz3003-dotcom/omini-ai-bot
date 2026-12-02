@@ -190,12 +190,17 @@ class Gate:
         return self._verify(user_id, flow, pin)
 
     def reset(self, user_id):
-        """Admin: PIN o'chiriladi, qulf va oqim bekor — keyingi kirishda yangi PIN."""
+        """Admin: PIN o'chiriladi, qulf va oqim bekor — keyingi kirishda yangi PIN.
+
+        Tartib muhim: avval `store.clear` — Postgres o'lik bo'lsa PinUnavailable
+        ko'tariladi va qulf/urinishlar YERIDA QOLADI. Aks holda `/pinreset`
+        bazaga yetmay turib qulfni jimina ochib, taxmin byudjetini nollardi
+        (fail-open)."""
+        if self.store is not None:
+            self.store.clear(user_id)
         self._flows.pop(user_id, None)
         self._locks.pop(user_id, None)
         self._attempts.pop(user_id, None)
-        if self.store is not None:
-            self.store.clear(user_id)
 
     def _verify(self, user_id, flow, pin):
         try:
