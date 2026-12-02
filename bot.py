@@ -585,6 +585,13 @@ async def pin_guard_middleware(handler, event, data):
     forced = command == "/start"
     if forced:
         PIN_GATE.cancel(user_id)
+        # Gate `send_welcome`ni yutadi — referal atributsiyasi shu yerda,
+        # havola bosilgan daqiqada yoziladi (first-touch, takror zararsiz).
+        args = text.split()[1:]
+        if args and args[0].startswith("ref") and args[0][3:].isdigit():
+            referrer_id = int(args[0][3:])
+            core.store.touch_user(referrer_id)
+            core.store.set_added_by(user_id, referrer_id)
     stage = await asyncio.to_thread(PIN_GATE.stage, user_id,
                                    core.store.prefs(user_id).get("pin_auth_at"), forced)
     if stage is None:

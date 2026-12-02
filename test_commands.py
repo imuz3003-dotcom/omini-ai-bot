@@ -1299,6 +1299,23 @@ class PinGate(unittest.IsolatedAsyncioTestCase):
         await self.clicked("btn_settings")
         self.assertIn("qulflangan", " ".join(self.alerts()))
 
+    # ------------------------------------------------------------- /start ref
+
+    async def test_start_ref_keeps_attribution_while_gated(self):
+        """Yakuniy review #8: gate yopiq bo'lganda `send_welcome` ishlamaydi,
+        lekin `/start ref999` bosilgan daqiqaning o'zida `added_by` yozilishi
+        kerak — aks holda referal hisobi butunlay yo'qoladi."""
+        await self.typed("/start ref999")
+        self.assertIn("PIN-kod o'rnatish", self.replies())
+        self.assertEqual(app.core.store.user(USER)["added_by"], 999)
+
+    async def test_start_ref_keeps_attribution_during_verify(self):
+        await self.open_session()
+        app.core.store.set_pref(USER, "pin_auth_at", time.time() - 9999)
+        await self.typed("/start ref999")
+        self.assertIn("PIN-kod", self.replies())
+        self.assertEqual(app.core.store.user(USER)["added_by"], 999)
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)
