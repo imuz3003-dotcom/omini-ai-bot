@@ -128,6 +128,31 @@ def update_of(text=None, user_id=USER, chat_id=None, chat_type="private", captio
     return {"update_id": int(time.time() * 1000) % 10_000_000, "message": message}
 
 
+_CB_SEQ = [0]
+
+
+def callback_of(data, user_id=USER, chat_id=None, message_id=555):
+    """CallbackQuery update — tugma bosilganini taqlid qiladi."""
+    chat_id = chat_id if chat_id is not None else user_id
+    _CB_SEQ[0] += 1
+    return {
+        "update_id": 900_000 + _CB_SEQ[0],
+        "callback_query": {
+            "id": f"cb{_CB_SEQ[0]}",
+            "from": {"id": user_id, "is_bot": False, "first_name": "Test", "username": "tester"},
+            "message": {
+                "message_id": message_id,
+                "date": int(time.time()),
+                "chat": {"id": chat_id, "type": "private"},
+                "from": {"id": 123456, "is_bot": True, "first_name": "omini"},
+                "text": "🏠 Asosiy menyu",
+            },
+            "data": data,
+            "chat_instance": "ci-1",
+        },
+    }
+
+
 class CommandRouting(unittest.TestCase):
     def setUp(self):
         self.session = FakeSession()
@@ -1030,6 +1055,12 @@ class PinGate(unittest.IsolatedAsyncioTestCase):
         self.store = FakePinStore()
         self._gate = app.PIN_GATE
         app.PIN_GATE = pingate.Gate(self.store)
+        # Har bir terilgan PIN ~0.1 s PBKDF2 (200 000 raund) sarflaydi — asyncio
+        # buni «slow callback» deb ogohlantiradi. Test ichida hash bir xil
+        # konstanta orqali qiyoslanadi, shuning uchun raundlarni pasaytirish
+        # natijani o'zgartirmaydi, shovqinni esa yo'qoladi.
+        self._rounds = pingate.PBKDF2_ROUNDS
+        pingate.PBKDF2_ROUNDS = 1_000
 
         async def fake_ask_ai(message, prompt, user_id, markup=None):
             self.ai_calls.append(prompt)
@@ -1044,6 +1075,7 @@ class PinGate(unittest.IsolatedAsyncioTestCase):
     def tearDown(self):
         app.ask_ai = self._real_ask_ai
         app.PIN_GATE = self._gate
+        pingate.PBKDF2_ROUNDS = self._rounds
         app.core.store.set_pref(USER, "pin_auth_at", 0)
 
     async def typed(self, text, chat_id=None, chat_type="private", user_id=USER, caption=None):
@@ -1059,6 +1091,13 @@ class PinGate(unittest.IsolatedAsyncioTestCase):
         self.store.rows[USER] = {"salt": b"s" * 16,
                                  "pin_hash": pingate.hash_pin(pin, b"s" * 16)}
         app.core.store.set_pref(USER, "pin_auth_at", time.time())
+
+    async def clicked(self, data, user_id=USER, chat_id=None):
+        await app.dp.feed_update(app.bot, types.Update.model_validate(
+            callback_of(data, user_id=user_id, chat_id=chat_id), context={"bot": app.bot}))
+
+    def alerts(self):
+        return [p.get("text", "") for name, p in self.session.calls if name == "AnswerCallbackQuery"]
 
     # ------------------------------------------------------------------ to'siq
 
@@ -1161,6 +1200,25 @@ class PinGate(unittest.IsolatedAsyncioTestCase):
         await self.typed(f"/pinreset {USER}", user_id=app.ADMIN_ID, chat_id=app.ADMIN_ID)
         self.assertIn("Bunday buyruq yo'q", self.replies(app.ADMIN_ID))
         self.assertNotIn("PIN-kod o'rnatish", self.replies(app.ADMIN_ID))
+
+    # ------------------------------------------------------------------ tugmalar
+
+    async def test_button_is_blocked_until_pin_is_set(self):
+        await self.clicked("btn_help")
+        self.assertIn("PIN", " ".join(self.alerts()))
+        self.assertEqual(self.session.texts(), [], "handler ishlamasligi kerak")
+
+    async def test_button_works_after_verification(self):
+        await self.open_session()
+        await self.clicked("btn_help")
+        self.assertNotIn("PIN", " ".join(self.alerts()))
+        self.assertIn("Intizom", self.replies())
+
+    async def test_button_blocked_while_locked(self):
+        await self.open_session()
+        app.PIN_GATE._locks[USER] = time.time() + 900
+        await self.clicked("btn_settings")
+        self.assertIn("qulflangan", " ".join(self.alerts()))
 
 
 if __name__ == "__main__":

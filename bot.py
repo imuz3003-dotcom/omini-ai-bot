@@ -627,6 +627,29 @@ async def ban_guard_middleware(handler, event, data):
     return await handler(event, data)
 
 
+@dp.callback_query.outer_middleware()
+async def pin_guard_callback_middleware(handler, event, data):
+    """Tugmalar ham preflight'dan o'tmaydi — gate yopiq bo'lsa ular ham yopiq."""
+    user = event.from_user
+    chat_type = getattr(getattr(event, "message", None), "chat", None)
+    if user is None or (chat_type is not None and chat_type.type != "private"):
+        return await handler(event, data)
+    stage = await asyncio.to_thread(PIN_GATE.stage, user.id,
+                                   core.store.prefs(user.id).get("pin_auth_at"))
+    if stage is None:
+        return await handler(event, data)
+    if stage == "locked":
+        text = "⛔ PIN qulflangan — " + core.human_span(PIN_GATE.lock_left(user.id)) + " kuting."
+    elif stage in ("set", "repeat"):
+        text = "🔐 Avval PIN-kodingizni o'rnating (4 raqamli kod yozing)."
+    else:
+        text = "🔐 Davom etish uchun PIN'ingizni yozing."
+    try:
+        await event.answer(text, show_alert=True)
+    except TelegramAPIError:
+        pass
+
+
 def group_allowed(message) -> bool:
     """Guruhda bot faqat unga yo'naltirilgan xabarlarga javob beradi."""
     text = message.text or message.caption or ""
