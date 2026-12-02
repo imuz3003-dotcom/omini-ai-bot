@@ -575,10 +575,14 @@ async def pin_guard_middleware(handler, event, data):
         return await handler(event, data)
     user_id = user.id
     text = event.text or ""
-    if is_admin(user_id) and text.startswith("/pinreset"):
+    # So'z chegarasi: `/pinresetX` yoki `/startX` buyruq EMAS — ular chetlashtiril-
+    # masligi kerak, aks holda qulflangan admin darvozani aylanib o'tib noma'lum
+    # buyruq javobiga chiqadi va gate xulqini sizdiradi.
+    command = text.split()[0].split("@")[0] if text.split() else ""
+    if is_admin(user_id) and command == "/pinreset":
         return await handler(event, data)   # qulf/oqim admini tiklashdan chetlashtirmasin
     core.store.touch_user(user_id, username=user.username, first_name=user.first_name)
-    forced = text.startswith("/start")
+    forced = command == "/start"
     if forced:
         PIN_GATE.cancel(user_id)
     stage = await asyncio.to_thread(PIN_GATE.stage, user_id,
@@ -741,6 +745,8 @@ HELP_TEXT = (
     "<code>/get</code> · <code>/put</code>. Bot faqat siz ruxsat bergan kataloglar ichida ishlaydi, "
     "katalog o'chirilmaydi. <code>/device</code> — qurilmalar, <code>/unpair nom</code> — olib tashlash.\n"
     "🛑 <b>Bekor qilish</b> — <code>/stop</code> joriy javobni to'xtatadi.\n"
+    "🔐 <b>Xavfsizlik</b> — bot har 30 daqiqada yoki <code>/start</code> bilan "
+    "4 raqamli PIN'ingizni so'raydi. Almashtirish: <code>/pin</code>.\n"
     "⚠️ <b>Intizom</b> — haqoratli so'z birinchi marta ogohlantiradi, ikkinchi marta botdan <b>doimiy</b> bloklaydi: "
     "hech qaysi chatda (guruhlarda ham) yozolmaysiz, blokdani faqat admin ochadi.\n\n"
     "Boshqa buyruqlar: <code>/new</code> · <code>/settings</code> · <code>/model</code> · <code>/voice</code> · <code>/sites</code>"
@@ -1547,6 +1553,50 @@ async def cmd_unpair(message: types.Message, command: CommandObject):
         "Qayta ulash uchun qurilmada agentni <code>--pair</code> bilan ishga tushiring — "
         "u yangi kod beradi.",
     )
+
+
+@dp.message(Command("pin"))
+async def cmd_pin(message: types.Message):
+    """PIN'ni almashtirish. Gate ochiq bo'lishi shart — demak foydalanuvchi
+    PIN'ini allaqachon tasdiqlagan; tasdiqsiz almashtirish mumkin emas."""
+    if message.chat.type != "private":
+        return await notify(message, "🔐 PIN faqat shaxsiy chatda boshqariladi.")
+    if PIN_GATE.store is None:
+        return await notify(message, "🔓 PIN gate hozir o'chiq — almashtiriladigan kod yo'q.")
+    user_id = message.from_user.id
+    try:
+        PIN_GATE.reset(user_id)
+    except pingate.PinUnavailable:
+        return await notify(message, "🔒 Vaqtinchalik xavfsizlik xatosi. 1 daqiqadan so'ng "
+                                     "qayta urinib ko'ring.")
+    PIN_GATE.begin_set(user_id)
+    core.store.set_pref(user_id, "pin_auth_at", 0)
+    await notify(message, "🔓 Eski PIN o'chirildi. Endi <b>yangi</b> 4 raqamli PIN yozing.")
+
+
+@dp.message(Command("pinreset"))
+async def cmd_pinreset(message: types.Message, command: CommandObject = None):
+    """Admin: unutgan PIN'ni o'chiradi. Gate'dan mustaqil — aks holda qulflangan
+    admin hech kimni (yoki o'zini) chiqola olmay qoladi."""
+    if not is_admin(message.from_user.id):
+        return await notify(message, "⛔ Bu buyruq faqat admin uchun.")
+    if PIN_GATE.store is None:
+        return await notify(message, "🔓 PIN gate o'chiq — hech narsa tiklanmaydi.")
+    arg = (command.args or "").strip() if command else ""
+    if not arg.isdigit():
+        return await notify(message, "Ko'rinishi: <code>/pinreset 123456789</code> "
+                                     "(ID ro'yxati: <code>/users</code>)")
+    target = int(arg)
+    try:
+        PIN_GATE.reset(target)
+    except pingate.PinUnavailable:
+        # O'chirish bajarilmadi — `pin_auth_at`ga tegmaymiz, aks holda qismiy
+        # muvaffaqiyat foydalanuvchini PIN'siz ochiq qoldirardi.
+        return await notify(message, "🔒 Vaqtinchalik xavfsizlik xatosi. 1 daqiqadan so'ng "
+                                     "qayta urinib ko'ring.")
+    core.store.set_pref(target, "pin_auth_at", 0)
+    await notify(message, f"🔓 <code>{target}</code> uchun PIN o'chirildi — "
+                         "u endi yangi kod tanlaydi.")
 
 
 @dp.message(Command("cd"))
@@ -2476,6 +2526,7 @@ USER_COMMANDS = [
     ("rm", "Bitta faylni o'chirish"),
     ("cancel", "Joriy rejimni bekor qilish"),
     ("stop", "Joriy javobni bekor qilish"),
+    ("pin", "PIN-kodni almashtirish"),
     ("sites", "Dasturchi loyihalari"),
 ]
 
@@ -2496,6 +2547,7 @@ async def setup_menus():
             types.BotCommand(command="users", description="Foydalanuvchilar paneli (ism bilan)"),
             types.BotCommand(command="find", description="Ism/username/ID bo'yicha qidirish"),
             types.BotCommand(command="dm", description="Muayyan odamga xabar yuborish"),
+            types.BotCommand(command="pinreset", description="Foydalanuvchi PIN'ini o'chirish"),
         ],
         scope=types.BotCommandScopeChat(chat_id=ADMIN_ID),
     )

@@ -1191,15 +1191,73 @@ class PinGate(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(app.core.store.user(USER)["persona"], "coder")
         self.assertTrue(app.core.store.prefs(USER).get("pin_auth_at") > time.time() - 60)
 
-    async def test_admin_pinreset_is_not_swallowed_by_the_gate(self):
-        """Handler keyingi taskda, shuning uchun bu yerda kutish — «Bunday buyruq
-        yo'q» (noma'lum buyruq javobi), «🔐 PIN» emas: admin qulfda ham buyruqni
-        yozolishi kerak."""
-        app.PIN_GATE._locks[app.ADMIN_ID] = time.time() + 600
+    async def test_pin_command_starts_a_new_pin(self):
+        await self.open_session()
+        self.session.calls.clear()
+        await self.typed("/pin")
+        self.assertIn("Eski PIN o'chirildi", self.replies())
+        self.assertNotIn(USER, self.store.rows)
+        self.assertFalse(app.PIN_GATE.prompt_pending(USER))
+        self.session.calls.clear()
+        await self.typed("8123")
+        self.assertIn("Tasdiqlang", self.replies())
+
+    async def test_pin_command_says_gate_is_off(self):
+        app.PIN_GATE = pingate.Gate(None)
+        self.session.calls.clear()
+        await self.typed("/pin")
+        self.assertIn("o'chiq", self.replies())
+
+    async def test_pinreset_requires_admin(self):
+        await self.open_session()
+        self.session.calls.clear()
+        await self.typed(f"/pinreset {USER}")
+        self.assertIn("faqat admin uchun", self.replies())
+
+    async def test_pinreset_without_argument_shows_the_shape(self):
+        self.session.calls.clear()
+        await self.typed("/pinreset", user_id=app.ADMIN_ID, chat_id=app.ADMIN_ID)
+        self.assertIn("/pinreset 123456789", self.replies(app.ADMIN_ID))
+
+    async def test_pinreset_clears_session_mark_too(self):
+        """Eski `pin_auth_at` qolsa, administrator tiklagan kishi hamon ochiq yurardi."""
+        self.store.rows[USER] = {"salt": b"s" * 16,
+                                 "pin_hash": pingate.hash_pin("4913", b"s" * 16)}
+        app.core.store.set_pref(USER, "pin_auth_at", time.time())
+        await self.typed(f"/pinreset {USER}", user_id=app.ADMIN_ID, chat_id=app.ADMIN_ID)
+        self.assertEqual(app.core.store.prefs(USER).get("pin_auth_at"), 0)
+        self.assertNotIn(USER, self.store.rows)
+
+    async def test_admin_pinreset_works_while_locked(self):
+        self.store.rows[USER] = {"salt": b"s" * 16,
+                                 "pin_hash": pingate.hash_pin("4913", b"s" * 16)}
+        app.PIN_GATE._locks[USER] = time.time() + 600
         self.session.calls.clear()
         await self.typed(f"/pinreset {USER}", user_id=app.ADMIN_ID, chat_id=app.ADMIN_ID)
-        self.assertIn("Bunday buyruq yo'q", self.replies(app.ADMIN_ID))
-        self.assertNotIn("PIN-kod o'rnatish", self.replies(app.ADMIN_ID))
+        self.assertIn("PIN o'chirildi", self.replies(app.ADMIN_ID))
+        self.assertNotIn(USER, self.store.rows)
+
+    async def test_pinreset_reports_transient_error_when_store_down(self):
+        """Ruling 1: Postgres yiqilsa `Gate.reset` PinUnavailable ko'taradi. Admin
+        jim qolmasligi kerak, lekin `pin_auth_at` ham nolga tushmasligi kerak —
+        aks holda qismiy muvaffaqiyat foydalanuvchini ochiq qoldirardi."""
+        self.store.rows[USER] = {"salt": b"s" * 16,
+                                 "pin_hash": pingate.hash_pin("4913", b"s" * 16)}
+        app.core.store.set_pref(USER, "pin_auth_at", time.time())
+        self.store.unreachable = True  # FakeStore.clear() PinUnavailable ko'taradi
+        self.session.calls.clear()
+        await self.typed(f"/pinreset {USER}", user_id=app.ADMIN_ID, chat_id=app.ADMIN_ID)
+        self.assertIn("Vaqtinchalik xavfsizlik xatosi", self.replies(app.ADMIN_ID))
+        self.assertNotEqual(app.core.store.prefs(USER).get("pin_auth_at"), 0)
+
+    async def test_pinreset_prefix_still_gated_while_locked(self):
+        """Ruling 2: `/pinresetx` admin qulflangan holda gate'dan o'tib, noma'lum
+        buyruq javobiga chiqmasligi kerak — xulqni sizdiradi. Darhol qulf javobi."""
+        app.PIN_GATE._locks[app.ADMIN_ID] = time.time() + 600
+        self.session.calls.clear()
+        await self.typed("/pinresetx 5", user_id=app.ADMIN_ID, chat_id=app.ADMIN_ID)
+        self.assertIn("qulflangan", self.replies(app.ADMIN_ID))
+        self.assertNotIn("Bunday buyruq yo'q", self.replies(app.ADMIN_ID))
 
     # ------------------------------------------------------------------ tugmalar
 
