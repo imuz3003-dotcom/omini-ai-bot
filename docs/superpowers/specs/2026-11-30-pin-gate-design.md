@@ -40,7 +40,11 @@ shuning uchun qayta kirishni aniqlab bo'lmaydi — chegara sifatida **vaqt** va
     qayta ochiladi (Neon pooler idle'da uzadi). Barcha ulanish xatolari
     `PinUnavailable`ga aylantiriladi — chaqiruvchi Telegram matnini bilsin.
 - Oqim holati — xotira (dict), SQLite'da **emas**: `{user_id: {"stage":
-  "set_1"|"set_2"|"verify", "pin": ..., "attempts": int, "lock_until": float}}`.
+  "set_1"|"set_2"|"verify", "pin": ..., "asked": bool, "ts": float}}`.
+  Xato urinishlari va qulf oqimda **emas** — ular foydalanuvchiga tegishli
+  (`Gate._attempts`, `Gate._locks`; 4-Task): aks holda 4 xatodan keyin
+  `FLOW_TTL` (600 s) jim kutib oqimni o'ldirish hisobni ham nolga tushirar,
+  taxmin tezligi ikki baravar ortardi.
   Sabab: bu 2–3 daqiqalik o'tuvchi holat. Restart'da yo'qolsa PIN so'rov
   boshidan ketadi, ya'ni xavfsiz tomonga (fail-closed). Qulf shu yerda
   turgani uchun uni aldash qilib bo'lmaydi — hujumchi deploy'ni kuta olmaydi.
