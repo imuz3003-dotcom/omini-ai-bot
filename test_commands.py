@@ -30,6 +30,12 @@ os.environ["PROFANITY_BAN_HOURS"] = "0"
 os.environ["PROFANITY_WORDS"] = ""
 os.environ["DAILY_LIMIT"] = "150"
 os.environ["RATE_LIMIT_COUNT"] = "100"  # testda spam limiti aralashmasligi uchun
+# Gate testlari o'z PIN_GATE'ini quradi; qolgan barcha klasslar gate O'CHIQ
+# holatni kutadi. Developer `.env`ida DATABASE_URL paydo bo'lsa, import
+# vaqtidagi global gate yoqilib, 33 ta begona test buzildi (jonli kuzatildi)
+# — shuning uchun bu yerda bo'sh qiymat majburlanadi (dotenv mavjud
+# env-var'ni yozmaydi).
+os.environ["DATABASE_URL"] = ""
 
 if hasattr(sys.stdout, "reconfigure"):
     sys.stdout.reconfigure(encoding="utf-8")
