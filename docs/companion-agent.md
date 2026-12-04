@@ -2,7 +2,9 @@
 
 Bot Render'da ishlaydi, sizning kompyuter/telefoningiz esa NAT ostida — shuning
 uchun ulanishni doim **agent** boshlaydi. Agent ishlaguniga qadar Telegram'dagi
-qurilma buyruqlari (`/ls`, `/cat`, …) javobsiz qoladi.
+qurilma buyruqlari (`/ls`, `/cat`, …) javobsiz qoladi. Qurilma buyruqlari va
+tugmalari PIN gate ortida — shaxsiy chatda PIN tasdiqlanmaguncha ular ham
+yopiq (`docs/pin-gate.md`).
 
 Dizayn va xavfsizlik modeli: `docs/superpowers/specs/2026-11-13-companion-agent-design.md`.
 

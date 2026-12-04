@@ -32,6 +32,9 @@ ADMIN_ID = int(os.getenv("ADMIN_ID", "8692018182"))
 MODEL_NAME = os.getenv("MODEL_NAME", "gemini-3.5-flash-lite")
 MODEL_LIST = [m.strip() for m in os.getenv("MODEL_LIST", MODEL_NAME).split(",") if m.strip()]
 DB_PATH = os.getenv("DB_PATH", "bot_data.db")
+# PIN hashi shu yerda saqlanadi: Render Free'dagi SQLite har deployda o'chadi,
+# Postgres qatorlari esa qoladi. Bo'sh bo'lsa PIN gate butunlay o'chiq.
+PIN_DB_URL = (os.getenv("DATABASE_URL") or "").strip()
 LOG_FILE = os.getenv("LOG_FILE", "bot.log")
 TTS_LANGS = [l.strip() for l in os.getenv("TTS_LANGS", "uz,tr").split(",") if l.strip()]
 RATE_LIMIT_COUNT = int(os.getenv("RATE_LIMIT_COUNT", "6"))

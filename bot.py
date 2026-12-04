@@ -24,6 +24,7 @@ from aiohttp import web
 
 import botcore as core
 import devicehub
+import pingate
 import webhook
 
 bot = Bot(token=core.BOT_TOKEN)
@@ -37,6 +38,30 @@ BOT_URL = "https://t.me/"
 if not core.DEVICE_SECRET:
     logging.warning("DEVICE_SECRET o'rnatilmagan — qurilma pairingi deploy'dan keyin buziladi.")
 HUB = devicehub.DeviceHub(core.DEVICE_SECRET or secrets.token_hex(32))
+
+
+def build_pin_gate(dsn):
+    """`DATABASE_URL` bo'lmasa store None — gate o'chiq, bot eski xulqda yuradi."""
+    return pingate.Gate(pingate.PinStore(dsn) if dsn else None)
+
+
+PIN_GATE = build_pin_gate(core.PIN_DB_URL)
+if not core.PIN_DB_URL:
+    logging.warning("PIN gate o'chiq: DATABASE_URL sozlanmagan.")
+
+
+async def pin_bootstrap():
+    """`user_pin` jadvalini tayyorlaydi. Postgresga yetib bo'lmasa javob
+    False — bot yiqilmasligi kerak (Render protsess chiqsa o'ldiradi)."""
+    if PIN_GATE.store is None:
+        return False
+    try:
+        await asyncio.to_thread(PIN_GATE.store.register)
+        return True
+    except Exception as error:
+        logging.getLogger("pin").warning("PIN gate vaqtincha ishlamayapti (Postgres): %s", error)
+        return False
+
 
 pending_action: dict = {}
 last_image: dict = {}
@@ -503,6 +528,88 @@ async def preflight(message) -> bool:
     return True
 
 
+PIN_PROMPTS = {
+    "set": ("🔐 <b>PIN-kod o'rnatish</b>\n\n"
+            "Botdan foydalanish uchun 4 raqamli PIN tanlang. Uni eslab qoling yoki "
+            "yozib qo'ying — keyingi safar shu kod so'raladi."),
+    "repeat": "🔁 <b>Tasdiqlang</b>\n\nTanlagan PIN'ingizni yana bir marta yozing.",
+    "verify": "🔐 <b>PIN-kod</b>\n\nDavom etish uchun 4 raqamli PIN'ingizni yozing.",
+}
+
+
+async def pin_flow_reply(event, user_id, outcome):
+    """`pingate.Gate.submit()` natijasini foydalanuvchi matniga aylantiradi."""
+    if outcome == "saved":
+        return await notify(event, "✅ PIN o'rnatildi! Xohlagan savolingizni yozing 👇",
+                            markup=main_keyboard())
+    if outcome == "granted":
+        # Xabar gate'da yutilgani uchun menyu shu yerda qayta ko'rsatiladi —
+        # aks holda /start oqimidan keyin foydalanuvchi tugmasiz qolardi.
+        return await notify(event, "✅ Tasdiqlandi — davom eting 👇",
+                            markup=main_keyboard())
+    if outcome == "set":
+        return await notify(event, PIN_PROMPTS["repeat"])
+    if outcome == "repeat":
+        return await notify(event, "🔁 Raqamlar mos kelmadi.\n\n" + PIN_PROMPTS["set"])
+    if outcome == "newpin":
+        return await notify(event, "🔓 PIN o'chirilgan.\n\n" + PIN_PROMPTS["set"])
+    if outcome == "invalid":
+        return await notify(event, "⚠️ PIN — faqat 4 ta raqamdan iborat.")
+    if outcome == "wrong":
+        return await notify(event, f"❌ Noto'g'ri PIN. Yana <b>{PIN_GATE.attempts_left(user_id)}</b> "
+                                   "marta urinasiz.")
+    if outcome == "locked":
+        return await notify(event, "⛔ PIN 5 marta xato kirildi — "
+                                   f"<b>{core.human_span(PIN_GATE.lock_left(user_id))}</b> kuting.")
+    return await notify(event, "🔒 Vaqtinchalik xavfsizlik xatosi. 1 daqiqadan so'ng "
+                               "qayta urinib ko'ring.")
+
+
+@dp.message.outer_middleware()
+async def pin_guard_middleware(handler, event, data):
+    """PIN gate — shaxsiy chatdagi BARCHA xabarlar uchun old to'siq.
+    Middleware tanlandi: `F.text` catch-all handleri keyin qo'shilgan buyruqlarni
+    yutadi, shuning uchun raqamli yozuv AI suhbatiga emas, shu yerga tushishi kerak."""
+    user = event.from_user
+    if event.chat.type != "private" or user is None:
+        return await handler(event, data)
+    user_id = user.id
+    text = event.text or ""
+    # So'z chegarasi: `/pinresetX` yoki `/startX` buyruq EMAS — ular chetlashtiril-
+    # masligi kerak, aks holda qulflangan admin darvozani aylanib o'tib noma'lum
+    # buyruq javobiga chiqadi va gate xulqini sizdiradi.
+    command = text.split()[0].split("@")[0] if text.split() else ""
+    if is_admin(user_id) and command == "/pinreset":
+        return await handler(event, data)   # qulf/oqim admini tiklashdan chetlashtirmasin
+    core.store.touch_user(user_id, username=user.username, first_name=user.first_name)
+    forced = command == "/start"
+    if forced:
+        PIN_GATE.cancel(user_id)
+        # Gate `send_welcome`ni yutadi — referal atributsiyasi shu yerda,
+        # havola bosilgan daqiqada yoziladi (first-touch, takror zararsiz).
+        args = text.split()[1:]
+        if args and args[0].startswith("ref") and args[0][3:].isdigit():
+            referrer_id = int(args[0][3:])
+            core.store.touch_user(referrer_id)
+            core.store.set_added_by(user_id, referrer_id)
+    stage = await asyncio.to_thread(PIN_GATE.stage, user_id,
+                                   core.store.prefs(user_id).get("pin_auth_at"), forced)
+    if stage is None:
+        return await handler(event, data)
+    if stage == "locked":
+        return await notify(event, "⛔ PIN qulflangan. Yana <b>"
+                                   f"{core.human_span(PIN_GATE.lock_left(user_id))}</b> kuting.")
+    if PIN_GATE.prompt_pending(user_id):
+        PIN_GATE.mark_prompted(user_id)
+        return await notify(event, PIN_PROMPTS[stage])
+    if not text.strip():
+        return await notify(event, PIN_PROMPTS[stage])
+    outcome = await asyncio.to_thread(PIN_GATE.submit, user_id, text)
+    if outcome in ("saved", "granted"):
+        core.store.set_pref(user_id, "pin_auth_at", time.time())
+    return await pin_flow_reply(event, user_id, outcome)
+
+
 @dp.message.outer_middleware()
 async def message_ban_guard(handler, event, data):
     """Blok — xabarning BARCHA turlari uchun umumiy to'siq.
@@ -529,6 +636,34 @@ async def ban_guard_middleware(handler, event, data):
             pass
         return
     return await handler(event, data)
+
+
+@dp.callback_query.outer_middleware()
+async def pin_guard_callback_middleware(handler, event, data):
+    """Tugmalar ham preflight'dan o'tmaydi — gate yopiq bo'lsa ular ham yopiq."""
+    user = event.from_user
+    chat_type = getattr(getattr(event, "message", None), "chat", None)
+    # Fail-closed: `event.message` yo'q callback shaxsiy chat deb qaraladi va
+    # gate'lanadi; o'tkazib yuborish faqat chat aniq mavjud VA private bo'lmaganida.
+    # `getattr(..., "type", "private")`: chat modeli maydoni bo'lmasa ham xato
+    # emas — shaxsiy hisoblanadi.
+    if user is None or (chat_type is not None
+                        and getattr(chat_type, "type", "private") != "private"):
+        return await handler(event, data)
+    stage = await asyncio.to_thread(PIN_GATE.stage, user.id,
+                                   core.store.prefs(user.id).get("pin_auth_at"))
+    if stage is None:
+        return await handler(event, data)
+    if stage == "locked":
+        text = "⛔ PIN qulflangan — " + core.human_span(PIN_GATE.lock_left(user.id)) + " kuting."
+    elif stage in ("set", "repeat"):
+        text = "🔐 Avval PIN-kodingizni o'rnating (4 raqamli kod yozing)."
+    else:
+        text = "🔐 Davom etish uchun PIN'ingizni yozing."
+    try:
+        await event.answer(text, show_alert=True)
+    except TelegramAPIError:
+        pass
 
 
 def group_allowed(message) -> bool:
@@ -622,6 +757,8 @@ HELP_TEXT = (
     "<code>/get</code> · <code>/put</code>. Bot faqat siz ruxsat bergan kataloglar ichida ishlaydi, "
     "katalog o'chirilmaydi. <code>/device</code> — qurilmalar, <code>/unpair nom</code> — olib tashlash.\n"
     "🛑 <b>Bekor qilish</b> — <code>/stop</code> joriy javobni to'xtatadi.\n"
+    "🔐 <b>Xavfsizlik</b> — bot har 30 daqiqada yoki <code>/start</code> bilan "
+    "4 raqamli PIN'ingizni so'raydi. Almashtirish: <code>/pin</code>.\n"
     "⚠️ <b>Intizom</b> — haqoratli so'z birinchi marta ogohlantiradi, ikkinchi marta botdan <b>doimiy</b> bloklaydi: "
     "hech qaysi chatda (guruhlarda ham) yozolmaysiz, blokdani faqat admin ochadi.\n\n"
     "Boshqa buyruqlar: <code>/new</code> · <code>/settings</code> · <code>/model</code> · <code>/voice</code> · <code>/sites</code>"
@@ -1428,6 +1565,53 @@ async def cmd_unpair(message: types.Message, command: CommandObject):
         "Qayta ulash uchun qurilmada agentni <code>--pair</code> bilan ishga tushiring — "
         "u yangi kod beradi.",
     )
+
+
+@dp.message(Command("pin"))
+async def cmd_pin(message: types.Message):
+    """PIN'ni almashtirish. Gate ochiq bo'lishi shart — demak foydalanuvchi
+    PIN'ini allaqachon tasdiqlagan; tasdiqsiz almashtirish mumkin emas."""
+    if message.chat.type != "private":
+        return await notify(message, "🔐 PIN faqat shaxsiy chatda boshqariladi.")
+    if PIN_GATE.store is None:
+        return await notify(message, "🔓 PIN gate hozir o'chiq — almashtiriladigan kod yo'q.")
+    user_id = message.from_user.id
+    try:
+        # Postgres so'rovi async handler'ni bloklamasligi uchun thread'da.
+        await asyncio.to_thread(PIN_GATE.reset, user_id)
+    except pingate.PinUnavailable:
+        return await notify(message, "🔒 Vaqtinchalik xavfsizlik xatosi. 1 daqiqadan so'ng "
+                                     "qayta urinib ko'ring.")
+    PIN_GATE.begin_set(user_id)
+    core.store.set_pref(user_id, "pin_auth_at", 0)
+    await notify(message, "🔓 Eski PIN o'chirildi. Endi <b>yangi</b> 4 raqamli PIN yozing.")
+
+
+@dp.message(Command("pinreset"))
+async def cmd_pinreset(message: types.Message, command: CommandObject = None):
+    """Admin: unutgan PIN'ni o'chiradi. Gate'dan mustaqil — aks holda qulflangan
+    admin hech kimni (yoki o'zini) chiqola olmay qoladi."""
+    if not is_admin(message.from_user.id):
+        return await notify(message, "⛔ Bu buyruq faqat admin uchun.")
+    if PIN_GATE.store is None:
+        return await notify(message, "🔓 PIN gate o'chiq — hech narsa tiklanmaydi.")
+    arg = (command.args or "").strip() if command else ""
+    # `isascii()` shart: "１２３".isdigit() True va int() uni 123'ga aylantiradi —
+    # keng maydonli raqamlar boshqa foydalanuvchining PIN'ini tiklashi mumkin.
+    if not (arg.isascii() and arg.isdigit()):
+        return await notify(message, "Ko'rinishi: <code>/pinreset 123456789</code> "
+                                     "(ID ro'yxati: <code>/users</code>)")
+    target = int(arg)
+    try:
+        await asyncio.to_thread(PIN_GATE.reset, target)
+    except pingate.PinUnavailable:
+        # O'chirish bajarilmadi — `pin_auth_at`ga tegmaymiz, aks holda qismiy
+        # muvaffaqiyat foydalanuvchini PIN'siz ochiq qoldirardi.
+        return await notify(message, "🔒 Vaqtinchalik xavfsizlik xatosi. 1 daqiqadan so'ng "
+                                     "qayta urinib ko'ring.")
+    core.store.set_pref(target, "pin_auth_at", 0)
+    await notify(message, f"🔓 <code>{target}</code> uchun PIN o'chirildi — "
+                         "u endi yangi kod tanlaydi.")
 
 
 @dp.message(Command("cd"))
@@ -2357,6 +2541,7 @@ USER_COMMANDS = [
     ("rm", "Bitta faylni o'chirish"),
     ("cancel", "Joriy rejimni bekor qilish"),
     ("stop", "Joriy javobni bekor qilish"),
+    ("pin", "PIN-kodni almashtirish"),
     ("sites", "Dasturchi loyihalari"),
 ]
 
@@ -2377,6 +2562,7 @@ async def setup_menus():
             types.BotCommand(command="users", description="Foydalanuvchilar paneli (ism bilan)"),
             types.BotCommand(command="find", description="Ism/username/ID bo'yicha qidirish"),
             types.BotCommand(command="dm", description="Muayyan odamga xabar yuborish"),
+            types.BotCommand(command="pinreset", description="Foydalanuvchi PIN'ini o'chirish"),
         ],
         scope=types.BotCommandScopeChat(chat_id=ADMIN_ID),
     )
@@ -2440,6 +2626,8 @@ async def main():
         await setup_menus()
     except TelegramAPIError as error:
         logging.warning("Menyu buyruqlari o'rnatilmadi: %s", error)
+    if not await pin_bootstrap():
+        logging.warning("PIN gate holati tekshirilmadi yoki o'chiq.")
     print(">> omini AI bot ishga tushdi!")
     await start_web_server()
     await start_updates()

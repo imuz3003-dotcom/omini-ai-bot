@@ -30,11 +30,19 @@ os.environ["PROFANITY_BAN_HOURS"] = "0"
 os.environ["PROFANITY_WORDS"] = ""
 os.environ["DAILY_LIMIT"] = "150"
 os.environ["RATE_LIMIT_COUNT"] = "100"  # testda spam limiti aralashmasligi uchun
+# Gate testlari o'z PIN_GATE'ini quradi; qolgan barcha klasslar gate O'CHIQ
+# holatni kutadi. Developer `.env`ida DATABASE_URL paydo bo'lsa, import
+# vaqtidagi global gate yoqilib, 33 ta begona test buzildi (jonli kuzatildi)
+# — shuning uchun bu yerda bo'sh qiymat majburlanadi (dotenv mavjud
+# env-var'ni yozmaydi).
+os.environ["DATABASE_URL"] = ""
 
 if hasattr(sys.stdout, "reconfigure"):
     sys.stdout.reconfigure(encoding="utf-8")
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+import pingate  # noqa: E402
+from test_pingate import FakeStore as FakePinStore  # noqa: E402
 import bot as app  # noqa: E402
 import devicehub  # noqa: E402
 from aiogram import types  # noqa: E402
@@ -124,6 +132,31 @@ def update_of(text=None, user_id=USER, chat_id=None, chat_type="private", captio
             {"file_id": "f", "file_unique_id": "u", "width": 10, "height": 10},
         ]
     return {"update_id": int(time.time() * 1000) % 10_000_000, "message": message}
+
+
+_CB_SEQ = [0]
+
+
+def callback_of(data, user_id=USER, chat_id=None, message_id=555):
+    """CallbackQuery update — tugma bosilganini taqlid qiladi."""
+    chat_id = chat_id if chat_id is not None else user_id
+    _CB_SEQ[0] += 1
+    return {
+        "update_id": 900_000 + _CB_SEQ[0],
+        "callback_query": {
+            "id": f"cb{_CB_SEQ[0]}",
+            "from": {"id": user_id, "is_bot": False, "first_name": "Test", "username": "tester"},
+            "message": {
+                "message_id": message_id,
+                "date": int(time.time()),
+                "chat": {"id": chat_id, "type": "private"},
+                "from": {"id": 123456, "is_bot": True, "first_name": "omini"},
+                "text": "🏠 Asosiy menyu",
+            },
+            "data": data,
+            "chat_instance": "ci-1",
+        },
+    }
 
 
 class CommandRouting(unittest.TestCase):
@@ -983,6 +1016,311 @@ class Transport(unittest.IsolatedAsyncioTestCase):
 
         self.assertTrue(through_webhook, "webhook orqali kelgan /help javobsiz qoldi")
         self.assertEqual(through_webhook, through_polling)
+
+
+class PinWiring(unittest.IsolatedAsyncioTestCase):
+    """Gate bo'lib-boot'ga ulanishi: Postgres bo'lmasa bot ESCA ishlashi kerak."""
+
+    def setUp(self):
+        self.session = FakeSession()
+        app.bot.session = self.session
+        self._gate = app.PIN_GATE
+
+    def tearDown(self):
+        app.PIN_GATE = self._gate
+
+    def test_gate_disabled_without_database_url(self):
+        self.assertIsNone(app.build_pin_gate("").store)
+
+    def test_gate_enabled_builds_a_store(self):
+        self.assertIsNotNone(app.build_pin_gate("postgresql://sinov/qator").store)
+
+    async def test_bootstrap_is_quiet_when_gate_off(self):
+        app.PIN_GATE = app.build_pin_gate("")
+        self.assertFalse(await app.pin_bootstrap())
+
+    async def test_bootstrap_survives_postgres_being_down(self):
+        """Boot'da Postgres yo'q bo'lsa protsess o'lmasligi kerak — Render
+        «Application exited early» bilan uni tushirib qo'yadi."""
+        class Broken:
+            def register(self):
+                raise OSError("Postgres yo'q")
+
+        app.PIN_GATE = pingate.Gate(Broken())
+        with self.assertLogs("pin", level="WARNING"):
+            self.assertFalse(await app.pin_bootstrap())
+
+
+class PinGate(unittest.IsolatedAsyncioTestCase):
+    """Gate dispatcher DARAJASIDA: raqamli yozuv AI suhbatiga tushmasligi,
+    yopiq gate hech bir funksiyani o'tkazmasligi kerak."""
+
+    def setUp(self):
+        self.session = FakeSession()
+        app.bot.session = self.session
+        self.store = FakePinStore()
+        self._gate = app.PIN_GATE
+        app.PIN_GATE = pingate.Gate(self.store)
+        # Har bir terilgan PIN ~0.1 s PBKDF2 (200 000 raund) sarflaydi — asyncio
+        # buni «slow callback» deb ogohlantiradi. Test ichida hash bir xil
+        # konstanta orqali qiyoslanadi, shuning uchun raundlarni pasaytirish
+        # natijani o'zgartirmaydi, shovqinni esa yo'qoladi.
+        self._rounds = pingate.PBKDF2_ROUNDS
+        pingate.PBKDF2_ROUNDS = 1_000
+
+        async def fake_ask_ai(message, prompt, user_id, markup=None):
+            self.ai_calls.append(prompt)
+
+        self.ai_calls = []
+        self._real_ask_ai = app.ask_ai
+        app.ask_ai = fake_ask_ai
+        app.core.store.unban(USER)
+        app.core.store.reset_strikes(USER)
+        app.core.store.set_pref(USER, "pin_auth_at", 0)
+
+    def tearDown(self):
+        app.ask_ai = self._real_ask_ai
+        app.PIN_GATE = self._gate
+        pingate.PBKDF2_ROUNDS = self._rounds
+        app.core.store.set_pref(USER, "pin_auth_at", 0)
+
+    async def typed(self, text, chat_id=None, chat_type="private", user_id=USER, caption=None):
+        payload = update_of(text, user_id=user_id, chat_id=chat_id or user_id,
+                            chat_type=chat_type, caption=caption)
+        await app.dp.feed_update(app.bot, types.Update.model_validate(payload, context={"bot": app.bot}))
+
+    def replies(self, chat_id=USER):
+        return " ".join(self.session.texts(chat_id))
+
+    async def open_session(self, pin="4913"):
+        """Oqimga tushmasdan sessiyani ochish uchun PIN'ni oldindan qo'yamiz."""
+        self.store.rows[USER] = {"salt": b"s" * 16,
+                                 "pin_hash": pingate.hash_pin(pin, b"s" * 16)}
+        app.core.store.set_pref(USER, "pin_auth_at", time.time())
+
+    async def clicked(self, data, user_id=USER, chat_id=None):
+        await app.dp.feed_update(app.bot, types.Update.model_validate(
+            callback_of(data, user_id=user_id, chat_id=chat_id), context={"bot": app.bot}))
+
+    def alerts(self):
+        return [p.get("text", "") for name, p in self.session.calls if name == "AnswerCallbackQuery"]
+
+    # ------------------------------------------------------------------ to'siq
+
+    async def test_first_message_asks_for_a_pin_and_reaches_nothing_else(self):
+        await self.typed("salom, qalaysiz?")
+        self.assertIn("PIN-kod o'rnatish", self.replies())
+        self.assertEqual(self.ai_calls, [], "gate yopiq bo'lganda AI'ga yetmaydi")
+
+    async def test_commands_are_gated_too(self):
+        for command in ("/help", "/image kosa", "/ls", "/device", "/settings"):
+            with self.subTest(command=command):
+                self.session.calls.clear()
+                await self.typed(command)
+                self.assertIn("PIN", self.replies())
+                self.assertNotIn("Bunday buyruq yo'q", self.replies())
+
+    async def test_media_is_gated(self):
+        """Rasm + caption: `event.text` None — gate yopiq bo'lsa tahlilga yetmaydi."""
+        self.session.calls.clear()
+        await self.typed(None, caption="bu nima?")
+        self.assertIn("PIN-kod o'rnatish", self.replies())
+        self.assertEqual(self.ai_calls, [])
+
+    async def test_group_chat_is_not_gated(self):
+        """Guruh gate'dan tashqari: PIN o'rnatilmagan foydalanuvchi ham guruhda
+        so'rov olmasligi kerak (guard olib tashlansa shu test yiqiladi)."""
+        await self.typed("/help", chat_id=-100123, chat_type="group")
+        self.assertNotIn("PIN-kod o'rnatish", self.replies(-100123))
+        self.assertNotIn("PIN-kod o'rnatish", self.replies())
+
+    # ------------------------------------------------------------------ oqim
+
+    async def test_set_then_confirm_opens_the_gate(self):
+        await self.typed("salom")            # 1) so'rov
+        await self.typed("4913")             # 2) tasdiq so'rovi
+        self.assertIn("Tasdiqlang", self.replies())
+        self.session.calls.clear()
+        await self.typed("4913")             # 3) saqlanadi
+        self.assertIn("PIN o'rnatildi", self.replies())
+        self.assertIn(USER, list(self.store.rows))
+        self.session.calls.clear()
+        self.ai_calls.clear()
+        await self.typed("keyingi xabar")
+        self.assertEqual(self.ai_calls, ["keyingi xabar"])
+
+    async def test_mismatched_confirmation_requires_a_new_pin(self):
+        await self.typed("salom")
+        await self.typed("4913")
+        self.session.calls.clear()
+        await self.typed("7777")
+        self.assertIn("mos kelmadi", self.replies())
+        self.assertNotIn(USER, list(self.store.rows))
+
+    async def test_start_reopens_the_prompt_even_inside_ttl(self):
+        await self.open_session()
+        self.session.calls.clear()
+        await self.typed("/start")
+        self.assertIn("PIN-kod", self.replies())
+        self.assertNotIn("Assalomu alaykum", self.replies())
+
+    async def test_correct_pin_after_start_shows_the_menu(self):
+        await self.open_session()
+        self.session.calls.clear()
+        await self.typed("/start")
+        self.session.calls.clear()
+        await self.typed("4913")
+        self.assertIn("Tasdiqlandi", self.replies())
+        joined = str(self.session.calls[-1][1])
+        self.assertIn("inline_keyboard", joined, "menyu qayta ko'rsatilishi kerak")
+
+    async def test_five_wrong_pins_lock_everything(self):
+        await self.open_session(pin="4913")
+        app.core.store.set_pref(USER, "pin_auth_at", time.time() - 9999)
+        await self.typed("salom")            # verify so'rovi
+        for _ in range(pingate.MAX_ATTEMPTS):
+            self.session.calls.clear()
+            await self.typed("0000")
+        self.session.calls.clear()
+        await self.typed("/help")
+        self.assertIn("qulflangan", self.replies())
+        self.assertEqual(self.ai_calls, [])
+
+    async def test_settings_survive_verification(self):
+        await self.open_session()
+        app.core.store.set_flag(USER, "persona", "coder")
+        app.core.store.set_pref(USER, "pin_auth_at", time.time() - 9999)
+        await self.typed("salom")
+        self.session.calls.clear()
+        await self.typed("4913")
+        self.assertIn("Tasdiqlandi", self.replies())
+        self.assertEqual(app.core.store.user(USER)["persona"], "coder")
+        self.assertTrue(app.core.store.prefs(USER).get("pin_auth_at") > time.time() - 60)
+
+    async def test_pin_command_starts_a_new_pin(self):
+        await self.open_session()
+        self.session.calls.clear()
+        await self.typed("/pin")
+        self.assertIn("Eski PIN o'chirildi", self.replies())
+        self.assertNotIn(USER, list(self.store.rows))
+        self.assertFalse(app.PIN_GATE.prompt_pending(USER))
+        self.session.calls.clear()
+        await self.typed("8123")
+        self.assertIn("Tasdiqlang", self.replies())
+
+    async def test_pin_command_says_gate_is_off(self):
+        app.PIN_GATE = pingate.Gate(None)
+        self.session.calls.clear()
+        await self.typed("/pin")
+        self.assertIn("o'chiq", self.replies())
+
+    async def test_pinreset_requires_admin(self):
+        await self.open_session()
+        self.session.calls.clear()
+        await self.typed(f"/pinreset {USER}")
+        self.assertIn("faqat admin uchun", self.replies())
+
+    async def test_pinreset_without_argument_shows_the_shape(self):
+        self.session.calls.clear()
+        await self.typed("/pinreset", user_id=app.ADMIN_ID, chat_id=app.ADMIN_ID)
+        self.assertIn("/pinreset 123456789", self.replies(app.ADMIN_ID))
+
+    async def test_pinreset_clears_session_mark_too(self):
+        """Eski `pin_auth_at` qolsa, administrator tiklagan kishi hamon ochiq yurardi."""
+        self.store.rows[USER] = {"salt": b"s" * 16,
+                                 "pin_hash": pingate.hash_pin("4913", b"s" * 16)}
+        app.core.store.set_pref(USER, "pin_auth_at", time.time())
+        await self.typed(f"/pinreset {USER}", user_id=app.ADMIN_ID, chat_id=app.ADMIN_ID)
+        self.assertEqual(app.core.store.prefs(USER).get("pin_auth_at"), 0)
+        self.assertNotIn(USER, list(self.store.rows))
+
+    async def test_admin_pinreset_works_while_locked(self):
+        self.store.rows[USER] = {"salt": b"s" * 16,
+                                 "pin_hash": pingate.hash_pin("4913", b"s" * 16)}
+        app.PIN_GATE._locks[USER] = time.time() + 600
+        self.session.calls.clear()
+        await self.typed(f"/pinreset {USER}", user_id=app.ADMIN_ID, chat_id=app.ADMIN_ID)
+        self.assertIn("PIN o'chirildi", self.replies(app.ADMIN_ID))
+        self.assertNotIn(USER, list(self.store.rows))
+
+    async def test_pinreset_reports_transient_error_when_store_down(self):
+        """Ruling 1: Postgres yiqilsa `Gate.reset` PinUnavailable ko'taradi. Admin
+        jim qolmasligi kerak, lekin `pin_auth_at` ham nolga tushmasligi kerak —
+        aks holda qismiy muvaffaqiyat foydalanuvchini ochiq qoldirardi."""
+        self.store.rows[USER] = {"salt": b"s" * 16,
+                                 "pin_hash": pingate.hash_pin("4913", b"s" * 16)}
+        app.core.store.set_pref(USER, "pin_auth_at", time.time())
+        self.store.unreachable = True  # FakeStore.clear() PinUnavailable ko'taradi
+        self.session.calls.clear()
+        await self.typed(f"/pinreset {USER}", user_id=app.ADMIN_ID, chat_id=app.ADMIN_ID)
+        self.assertIn("Vaqtinchalik xavfsizlik xatosi", self.replies(app.ADMIN_ID))
+        self.assertNotEqual(app.core.store.prefs(USER).get("pin_auth_at"), 0)
+
+    async def test_pinreset_rejects_non_ascii_digits(self):
+        """A2 (deferred fix): "１２３".isdigit() True va int() uni 123'ga aylantiradi —
+        keng maydonli raqamlar yozilsa format javobi qaytishi kerak, tiklash emas."""
+        self.session.calls.clear()
+        await self.typed("/pinreset １２３", user_id=app.ADMIN_ID, chat_id=app.ADMIN_ID)
+        self.assertIn("/pinreset 123456789", self.replies(app.ADMIN_ID))
+        self.assertNotIn("o'chirildi", self.replies(app.ADMIN_ID))
+
+    async def test_pinreset_prefix_still_gated_while_locked(self):
+        """Ruling 2: `/pinresetx` admin qulflangan holda gate'dan o'tib, noma'lum
+        buyruq javobiga chiqmasligi kerak — xulqni sizdiradi. Darhol qulf javobi."""
+        app.PIN_GATE._locks[app.ADMIN_ID] = time.time() + 600
+        self.session.calls.clear()
+        await self.typed("/pinresetx 5", user_id=app.ADMIN_ID, chat_id=app.ADMIN_ID)
+        self.assertIn("qulflangan", self.replies(app.ADMIN_ID))
+        self.assertNotIn("Bunday buyruq yo'q", self.replies(app.ADMIN_ID))
+
+    # ------------------------------------------------------------------ tugmalar
+
+    async def test_button_is_blocked_until_pin_is_set(self):
+        await self.clicked("btn_help")
+        self.assertIn("PIN", " ".join(self.alerts()))
+        self.assertEqual(self.session.texts(), [], "handler ishlamasligi kerak")
+
+    async def test_callback_without_message_is_still_gated(self):
+        """A3 (deferred fix): `event.message` yo'q callback ham gate'lanishi kerak.
+
+        Hozir inline rejim yo'q — bu shox o'lik kod edi, lekin fail-open holida
+        qolganda kelajakdagi har qanday message-siz callback gate'ni aylanib
+        o'tardi. Xavfsiz yo'l: chatni bo'lmagani — shaxsiy deb qaraladi."""
+        payload = callback_of("btn_help", user_id=USER)
+        payload["callback_query"].pop("message")
+        await app.dp.feed_update(app.bot, types.Update.model_validate(
+            payload, context={"bot": app.bot}))
+        self.assertIn("PIN", " ".join(self.alerts()))
+        self.assertEqual(self.session.texts(), [], "handler ishlamasligi kerak")
+
+    async def test_button_works_after_verification(self):
+        await self.open_session()
+        await self.clicked("btn_help")
+        self.assertNotIn("PIN", " ".join(self.alerts()))
+        self.assertIn("Intizom", self.replies())
+
+    async def test_button_blocked_while_locked(self):
+        await self.open_session()
+        app.PIN_GATE._locks[USER] = time.time() + 900
+        await self.clicked("btn_settings")
+        self.assertIn("qulflangan", " ".join(self.alerts()))
+
+    # ------------------------------------------------------------- /start ref
+
+    async def test_start_ref_keeps_attribution_while_gated(self):
+        """Yakuniy review #8: gate yopiq bo'lganda `send_welcome` ishlamaydi,
+        lekin `/start ref999` bosilgan daqiqaning o'zida `added_by` yozilishi
+        kerak — aks holda referal hisobi butunlay yo'qoladi."""
+        await self.typed("/start ref999")
+        self.assertIn("PIN-kod o'rnatish", self.replies())
+        self.assertEqual(app.core.store.user(USER)["added_by"], 999)
+
+    async def test_start_ref_keeps_attribution_during_verify(self):
+        await self.open_session()
+        app.core.store.set_pref(USER, "pin_auth_at", time.time() - 9999)
+        await self.typed("/start ref999")
+        self.assertIn("PIN-kod", self.replies())
+        self.assertEqual(app.core.store.user(USER)["added_by"], 999)
 
 
 if __name__ == "__main__":
