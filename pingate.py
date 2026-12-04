@@ -279,11 +279,10 @@ class PinStore:
     @staticmethod
     def _psycopg_connect(dsn):
         import psycopg
-        # `statement_timeout`: qulf butun tarmoq urinishi ustida ushlanadi —
-        # qor teshgan socket barcha PIN amallarini cheksiz kutdirib,
-        # default-executor thread'larini shimab ketmasligi uchun chegara.
-        return psycopg.connect(dsn, autocommit=True, connect_timeout=8,
-                               options="-c statement_timeout=5000")
+        # Startup `options` parametri BO'LMAYDI: Neon pooler
+        # "-c statement_timeout=..." ni "unsupported startup parameter"
+        # bilan rad etadi — chegara _run'da SET LOCAL orqali beriladi.
+        return psycopg.connect(dsn, autocommit=True, connect_timeout=8)
 
     def _connection(self):
         if self._conn is None:
@@ -302,13 +301,21 @@ class PinStore:
             conn = None
             try:
                 conn = self._connection()
-                with conn.cursor() as cur:
-                    cur.execute(sql, params)
-                    if fetch == "one":
-                        row = cur.fetchone()
-                        # `convert` himoyali blok ICHIDA chaqiriladi: NULL/ma'u
-                        # qatorning TypeError'i ham PinUnavailable bo'ladi.
-                        return row if convert is None else convert(row)
+                # SET LOCAL + so'rov BITTA tranzaksiyada: pooler
+                # (transaction pooling) tranzaksiyani bitta server
+                # ulanishiga bog'laydi — chegara so'rovga albatta yetib
+                # boradi. Qulf butun tarmoq urinishi ustida cheksiz
+                # ushlanib qolmasligi uchun vaqt chegarasi shart.
+                with conn.transaction():
+                    with conn.cursor() as cur:
+                        cur.execute("SET LOCAL statement_timeout = 5000")
+                        cur.execute(sql, params)
+                        if fetch == "one":
+                            row = cur.fetchone()
+                            # `convert` himoyali blok ICHIDA chaqiriladi:
+                            # NULL/ma'u qatorning TypeError'i ham
+                            # PinUnavailable bo'ladi.
+                            return row if convert is None else convert(row)
                 return None
             except Exception as error:
                 self._conn = None

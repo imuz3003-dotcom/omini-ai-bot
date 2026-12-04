@@ -7,6 +7,7 @@ yoki dispatcher) ekani noaniq qoladi.
 Ishga tushirish:  python -m unittest test_pingate -v
 """
 
+import contextlib
 import inspect
 import os
 import sys
@@ -497,6 +498,10 @@ class FakeConnection:
     def cursor(self):
         return FakeCursor(self)
 
+    @contextlib.contextmanager
+    def transaction(self):
+        yield
+
     def close(self):
         self.closed += 1
 
@@ -506,7 +511,7 @@ class PinStore(unittest.TestCase):
         conn = FakeConnection()
         store = pingate.PinStore("postgresql://x/y", connector=lambda dsn: conn)
         store.register()
-        sql = conn.executed[0][0]
+        sql = next(s for s, _ in conn.executed if "CREATE" in s)
         self.assertIn("CREATE TABLE IF NOT EXISTS user_pin", sql)
         self.assertIn("salt BYTEA", sql)
 
@@ -516,7 +521,7 @@ class PinStore(unittest.TestCase):
         row = store.get(42)
         self.assertEqual(row["salt"], b"s" * 16)
         self.assertEqual(row["pin_hash"], b"h" * 32)
-        sql, params = conn.executed[0]
+        sql, params = next((s, p) for s, p in conn.executed if "SELECT" in s)
         self.assertIn("FROM user_pin WHERE user_id=%s", sql)
         self.assertEqual(params, (42,))
 
@@ -528,7 +533,7 @@ class PinStore(unittest.TestCase):
         conn = FakeConnection()
         store = pingate.PinStore("dsn", connector=lambda dsn: conn)
         store.set_pin(42, b"s" * 16, b"h" * 32)
-        sql, params = conn.executed[0]
+        sql, params = next((s, p) for s, p in conn.executed if "user_pin" in s)
         self.assertIn("ON CONFLICT (user_id) DO UPDATE", sql)
         self.assertEqual(params[:3], (42, b"s" * 16, b"h" * 32))
         self.assertIsInstance(params[3], float)
@@ -537,7 +542,8 @@ class PinStore(unittest.TestCase):
         conn = FakeConnection()
         store = pingate.PinStore("dsn", connector=lambda dsn: conn)
         store.clear(42)
-        self.assertIn("DELETE FROM user_pin WHERE user_id=%s", conn.executed[0][0])
+        delete = next(s for s, _ in conn.executed if "DELETE" in s)
+        self.assertIn("DELETE FROM user_pin WHERE user_id=%s", delete)
 
     def test_broken_connection_raises_pin_unavailable(self):
         def connector(dsn):
@@ -582,7 +588,8 @@ class PinStore(unittest.TestCase):
         conn = FakeConnection()
         store = pingate.PinStore("dsn", connector=lambda dsn: conn)
         store.set_pin("42", b"s" * 16, b"h" * 32)
-        self.assertEqual(conn.executed[0][1][:1], (42,))
+        params = next(p for s, p in conn.executed if "user_pin" in s)
+        self.assertEqual(params[:1], (42,))
         with self.assertRaises(ValueError):
             store.clear("abc")
 
@@ -684,14 +691,26 @@ class PinStore(unittest.TestCase):
                     store.get(42)
 
     def test_psycopg_connect_bounds_statements_and_keeps_timeouts(self):
-        # Qulf butun tarmoq urinishi ustida ushlanadi: teshik socket barcha
-        # PIN amallarini kutdirib, default executor thread'larini shimab
-        # ketmasligi uchun so'rov vaqtiga chegara qo'yilgan.
+        # Neon pooler `options="-c ..."` startup parametrini RAD ETADI
+        # ("unsupported startup parameter in options" — jonli sinovda
+        # ko'rildi). Chegara endi har tranzaksiyada SET LOCAL bilan
+        # (test_statements_run_inside_a_local_timeout_transaction).
         src = inspect.getsource(pingate.PinStore._psycopg_connect)
-        self.assertTrue('options="-c statement_timeout=5000"' in src,
-                        "so'rov vaqtiga chegara bo'lishi shart")
+        self.assertNotIn("options=", src,
+                         "pooler startup options'ni qabilmaydi")
         self.assertTrue("connect_timeout=8" in src)
         self.assertTrue("autocommit=True" in src)
+
+    def test_statements_run_inside_a_local_timeout_transaction(self):
+        # Teshik socket/PIN so'rovi qulfni cheksiz ushlamasligi uchun
+        # statement_timeout MAVJO bo'lishi shart — lekin pooler uchun
+        # tranzaksiya ichida, SET LOCAL ko'rinishida.
+        conn = FakeConnection(row=(memoryview(b"s" * 16), memoryview(b"h" * 32)))
+        store = pingate.PinStore("dsn", connector=lambda dsn: conn)
+        store.get(42)
+        sqls = [s for s, _ in conn.executed]
+        self.assertEqual(sqls[0], "SET LOCAL statement_timeout = 5000")
+        self.assertIn("SELECT salt, pin_hash", sqls[1])
 
     def test_one_cached_connection_is_shared_serially_by_threads(self):
         # Task 7 `asyncio.to_thread` orqali chaqiradi: bitta ulanish ikki
@@ -714,6 +733,11 @@ class DeadConnection:
     def cursor(self):
         raise ConnectionError("server closed the connection unexpectedly")
 
+    @contextlib.contextmanager
+    def transaction(self):
+        raise ConnectionError("server closed the connection unexpectedly")
+        yield
+
     def close(self):
         self.closed += 1
 
@@ -725,6 +749,11 @@ class LeakConnection:
 
     def cursor(self):
         raise RuntimeError(self.message)
+
+    @contextlib.contextmanager
+    def transaction(self):
+        raise RuntimeError(self.message)
+        yield
 
     def close(self):
         self.closed += 1
@@ -759,6 +788,10 @@ class StrictConnection:
 
     def cursor(self):
         return StrictCursor(self)
+
+    @contextlib.contextmanager
+    def transaction(self):
+        yield
 
     def close(self):
         pass
