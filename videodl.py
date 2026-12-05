@@ -16,10 +16,11 @@ MAX_MB = 45
 
 _YT_HOSTS = {"youtube.com", "youtu.be", "m.youtube.com", "www.youtube.com", "www.youtu.be"}
 _IG_HOSTS = {"instagram.com", "www.instagram.com"}
+_TT_HOSTS = {"tiktok.com", "www.tiktok.com", "vm.tiktok.com", "vt.tiktok.com"}
 
 
 def video_id(url: str):
-    """YouTube/Instagram video havolasidan ID/shortcode oladi; boshqasi — None."""
+    """YouTube/Instagram/TikTok video havolasidan ID/shortcode oladi; boshqasi — None."""
     try:
         parts = urllib.parse.urlsplit((url or "").strip())
     except ValueError:
@@ -31,6 +32,12 @@ def video_id(url: str):
     if host in _IG_HOSTS:
         if len(seg) >= 2 and seg[0] in ("reel", "p", "tv"):
             return seg[1]
+        return None
+    if host in _TT_HOSTS:
+        if host.split(".")[0] in ("vm", "vt"):
+            return seg[0] if len(seg) == 1 else None
+        if len(seg) >= 3 and seg[0].startswith("@") and seg[1] == "video":
+            return seg[2]
         return None
     if host not in _YT_HOSTS:
         return None

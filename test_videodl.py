@@ -68,6 +68,21 @@ class YoutubeVideoId(unittest.TestCase):
                     "https://www.instagram.com/explore/tags/cat/"):
             self.assertIsNone(videodl.video_id(url), url)
 
+    def test_tiktok_video_url_returns_id(self):
+        self.assertEqual(
+            videodl.video_id("https://www.tiktok.com/@user/video/7123456789012345678"
+                             "?is_from_webapp=1&sender_device=pc"),
+            "7123456789012345678")
+
+    def test_tiktok_short_link_accepted(self):
+        self.assertEqual(videodl.video_id("https://vm.tiktok.com/ZMabcdef1/"),
+                         "ZMabcdef1")
+
+    def test_tiktok_bare_profile_rejected(self):
+        for url in ("https://www.tiktok.com/",
+                    "https://www.tiktok.com/@username"):
+            self.assertIsNone(videodl.video_id(url), url)
+
 
 class BuildArgs(unittest.TestCase):
     def setUp(self):

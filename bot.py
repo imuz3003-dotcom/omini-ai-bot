@@ -1618,12 +1618,12 @@ async def cmd_pinreset(message: types.Message, command: CommandObject = None):
 
 @dp.message(Command("video"))
 async def cmd_video(message: types.Message, command: CommandObject = None):
-    """YouTube/Instagram havolasini video fayl bo'lib qaytaradi (yt-dlp orqali)."""
+    """YouTube/Instagram/TikTok havolasini video fayl bo'lib qaytaradi (yt-dlp orqali)."""
     arg = (command.args or "").strip() if command else ""
     url = arg if arg.startswith("http") else f"https://{arg}" if arg else ""
     if not videodl.video_id(url):
-        return await notify(message, "Ko'rinishi: <code>/video https://www.youtube.com/watch?v=...</code>\n"
-                                     "Yoki Instagram reel: <code>/video https://www.instagram.com/reel/.../</code>")
+        return await notify(message, "Ko'rinishi: <code>/video &lt;havola&gt;</code> — "
+                                     "YouTube, Instagram reel yoki TikTok videosi.")
     await notify(message, "⏳ Video yuklanmoqda... Bu 15–60 sekund vaqt olishi mumkin.")
     res = await videodl.download(url)
     try:
