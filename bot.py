@@ -24,6 +24,7 @@ from aiohttp import web
 
 import botcore as core
 import devicehub
+import dlprobe
 import pingate
 import webhook
 
@@ -1612,6 +1613,34 @@ async def cmd_pinreset(message: types.Message, command: CommandObject = None):
     core.store.set_pref(target, "pin_auth_at", 0)
     await notify(message, f"🔓 <code>{target}</code> uchun PIN o'chirildi — "
                          "u endi yangi kod tanlaydi.")
+
+
+@dp.message(Command("dltest"))
+async def cmd_dltest(message: types.Message, command: CommandObject = None):
+    """Spike (VAQTINCHALIK): YouTube Render IP'sidan yuklanadimi — shu savolga
+    javob izlaymiz. Test tugagach bu handler va dlprobe.py o'chiriladi."""
+    if not is_admin(message.from_user.id):
+        return
+    url = (command.args or "").strip() if command else ""
+    if not url.startswith("http"):
+        return await notify(message, "Ko'rinishi: <code>/dltest https://www.youtube.com/watch?v=...</code>")
+    info = dlprobe.env_info()
+    await notify(message, "⏳ Probe: Render IP. yt-dlp=%s, node=%s, ffmpeg=%s" %
+                 (info["yt_dlp"], bool(info["node"]), bool(info["ffmpeg"])))
+    res = await dlprobe.probe(url)
+    if res["ok"]:
+        await notify(message, "✅ YUKLANDI: %.1f MB, %.1f s. Video quyida." %
+                     (res["size"] / 1e6, res["elapsed"]))
+        if res["size"] <= dlprobe.MAX_MB * 1_000_000:
+            try:
+                await message.answer_video(video=types.FSInputFile(res["file"],
+                                                        filename="probe.mp4"))
+            except TelegramAPIError as error:
+                await notify(message, "⚠ Telegram yuborish xatosi: <code>%s</code>" % str(error)[:200])
+    else:
+        await notify(message, "❌ BO'LMADI (%.1f s). Log oxiri:\n<code>%s</code>" %
+                     (res["elapsed"], res["log"]))
+    dlprobe.cleanup(res)
 
 
 @dp.message(Command("cd"))
