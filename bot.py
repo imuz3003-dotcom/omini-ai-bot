@@ -24,7 +24,7 @@ from aiohttp import web
 
 import botcore as core
 import devicehub
-import dlprobe
+import videodl
 import pingate
 import webhook
 
@@ -683,6 +683,7 @@ def main_keyboard() -> InlineKeyboardMarkup:
         inline_keyboard=[
             [btn("💬 Yangi suhbat", data="btn_new"), btn("🎨 Rasm chizish", url=command_link("/image"))],
             [btn("🔎 Web-qidiruv", url=command_link("/search on")), btn("📗 Xulosa / Tarjima", url=command_link("/summarize"))],
+            [btn("🎬 Video (YouTube)", url=command_link("/video "))],
             [btn("🧠 Rejim va model", data="btn_modes"), btn("⚙️ Sozlamalar", data="btn_settings")],
             [btn("ℹ️ Yordam", data="btn_help"), btn("🌐 Loyihalar", data="btn_sites"), btn("👨‍💻 Dasturchi", data="btn_creator")],
         ]
@@ -1615,32 +1616,31 @@ async def cmd_pinreset(message: types.Message, command: CommandObject = None):
                          "u endi yangi kod tanlaydi.")
 
 
-@dp.message(Command("dltest"))
-async def cmd_dltest(message: types.Message, command: CommandObject = None):
-    """Spike (VAQTINCHALIK): YouTube Render IP'sidan yuklanadimi — shu savolga
-    javob izlaymiz. Test tugagach bu handler va dlprobe.py o'chiriladi."""
-    if not is_admin(message.from_user.id):
-        return
-    url = (command.args or "").strip() if command else ""
-    if not url.startswith("http"):
-        return await notify(message, "Ko'rinishi: <code>/dltest https://www.youtube.com/watch?v=...</code>")
-    info = dlprobe.env_info()
-    await notify(message, "⏳ Probe: Render IP. yt-dlp=%s, node=%s, ffmpeg=%s" %
-                 (info["yt_dlp"], bool(info["node"]), bool(info["ffmpeg"])))
-    res = await dlprobe.probe(url)
-    if res["ok"]:
-        await notify(message, "✅ YUKLANDI: %.1f MB, %.1f s. Video quyida." %
-                     (res["size"] / 1e6, res["elapsed"]))
-        if res["size"] <= dlprobe.MAX_MB * 1_000_000:
-            try:
-                await message.answer_video(video=types.FSInputFile(res["file"],
-                                                        filename="probe.mp4"))
-            except TelegramAPIError as error:
-                await notify(message, "⚠ Telegram yuborish xatosi: <code>%s</code>" % str(error)[:200])
-    else:
-        await notify(message, "❌ BO'LMADI (%.1f s). Log oxiri:\n<code>%s</code>" %
-                     (res["elapsed"], res["log"]))
-    dlprobe.cleanup(res)
+@dp.message(Command("video"))
+async def cmd_video(message: types.Message, command: CommandObject = None):
+    """YouTube havolasini video fayl bo'lib qaytaradi (yt-dlp orqali)."""
+    arg = (command.args or "").strip() if command else ""
+    url = arg if arg.startswith("http") else f"https://{arg}" if arg else ""
+    if not videodl.youtube_video_id(url):
+        return await notify(message, "Ko'rinishi: <code>/video "
+                                     "https://www.youtube.com/watch?v=...</code>\n"
+                                     "Hozircha faqat YouTube havollari.")
+    await notify(message, "⏳ Video yuklanmoqda... Bu 15–60 sekund vaqt olishi mumkin.")
+    res = await videodl.download(url)
+    try:
+        if res["ok"]:
+            await message.answer_video(
+                video=types.FSInputFile(res["file"]),
+                caption=os.path.basename(res["file"])[:120])
+        else:
+            text = videodl.FAILURE_MESSAGES[res["error"]]
+            if res["error"] == "generic":
+                text += "\n<code>%s</code>" % res["log"][-400:]
+            await notify(message, text)
+    except TelegramAPIError as error:
+        await notify(message, "⚠ Telegram yuborish xatosi: <code>%s</code>" % str(error)[:200])
+    finally:
+        videodl.cleanup(res)
 
 
 @dp.message(Command("cd"))
