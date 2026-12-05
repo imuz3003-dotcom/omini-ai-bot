@@ -20,10 +20,11 @@ from aiogram.enums import ChatAction
 from aiogram.exceptions import TelegramAPIError
 from aiogram.filters import Command, CommandObject, CommandStart
 from aiogram.types import BufferedInputFile, InlineKeyboardButton, InlineKeyboardMarkup
-from aiohttp import web
+from aiohttp import ClientSession, ClientTimeout, web
 
 import botcore as core
 import devicehub
+import keepalive
 import videodl
 import pingate
 import webhook
@@ -2610,6 +2611,25 @@ async def handle_health(request):
     return web.json_response(data)
 
 
+_BACKGROUND_TASKS = []
+
+
+async def keepalive_loop():
+    """Render instaniyasini uxlatmaslik uchun o'z /health'imizni shurillaymiz.
+
+    Tashqi manzil (RENDER_EXTERNAL_URL) router orqali o'tadi — Render
+    faollikni shu kiruvchi so'rovlar bilan o'lchaydi.
+    """
+    base = PUBLIC_URL or f"http://127.0.0.1:{os.environ.get('PORT', '8080')}"
+
+    async def fetch(url):
+        async with ClientSession(timeout=ClientTimeout(total=30)) as session:
+            async with session.get(url) as resp:
+                await resp.read()
+
+    await keepalive.ping_loop(base.rstrip("/") + "/health", asyncio.sleep, fetch)
+
+
 async def start_web_server():
     app = web.Application()
     app["hub"] = HUB
@@ -2662,6 +2682,7 @@ async def main():
         logging.warning("PIN gate holati tekshirilmadi yoki o'chiq.")
     print(">> omini AI bot ishga tushdi!")
     await start_web_server()
+    _BACKGROUND_TASKS.append(asyncio.create_task(keepalive_loop()))
     await start_updates()
 
 
