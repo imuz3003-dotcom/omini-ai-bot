@@ -15,10 +15,11 @@ from importlib.metadata import version as _pkg_version
 MAX_MB = 45
 
 _YT_HOSTS = {"youtube.com", "youtu.be", "m.youtube.com", "www.youtube.com", "www.youtu.be"}
+_IG_HOSTS = {"instagram.com", "www.instagram.com"}
 
 
-def youtube_video_id(url: str):
-    """YouTube video havolasidan ID oladi; boshqa sayt/IDsiz sahifa — None."""
+def video_id(url: str):
+    """YouTube/Instagram video havolasidan ID/shortcode oladi; boshqasi — None."""
     try:
         parts = urllib.parse.urlsplit((url or "").strip())
     except ValueError:
@@ -26,15 +27,18 @@ def youtube_video_id(url: str):
     if parts.scheme not in ("http", "https"):
         return None
     host = parts.netloc.lower().split(":")[0]
+    seg = [s for s in parts.path.split("/") if s]
+    if host in _IG_HOSTS:
+        if len(seg) >= 2 and seg[0] in ("reel", "p", "tv"):
+            return seg[1]
+        return None
     if host not in _YT_HOSTS:
         return None
     if host.endswith("youtu.be"):
-        vid = parts.path.lstrip("/").split("/")[0]
-        return vid or None
+        return seg[0] if seg else None
     qs = urllib.parse.parse_qs(parts.query)
     if "v" in qs and qs["v"][0]:
         return qs["v"][0]
-    seg = [s for s in parts.path.split("/") if s]
     if len(seg) >= 2 and seg[0] in ("shorts", "embed", "live"):
         return seg[1]
     return None
@@ -68,7 +72,8 @@ _MARKERS = (
     ("timeout", None),
     ("too_large", ("larger than max-filesize", "requested format is not available")),
     ("blocked", ("sign in to confirm", "not a bot", "captcha")),
-    ("unavailable", ("video unavailable", "has been removed", "private video")),
+    ("unavailable", ("video unavailable", "has been removed", "private video",
+                     "login required", "page isn't available")),
 )
 
 

@@ -683,7 +683,7 @@ def main_keyboard() -> InlineKeyboardMarkup:
         inline_keyboard=[
             [btn("💬 Yangi suhbat", data="btn_new"), btn("🎨 Rasm chizish", url=command_link("/image"))],
             [btn("🔎 Web-qidiruv", url=command_link("/search on")), btn("📗 Xulosa / Tarjima", url=command_link("/summarize"))],
-            [btn("🎬 Video (YouTube)", url=command_link("/video "))],
+            [btn("🎬 Video yuklash", url=command_link("/video "))],
             [btn("🧠 Rejim va model", data="btn_modes"), btn("⚙️ Sozlamalar", data="btn_settings")],
             [btn("ℹ️ Yordam", data="btn_help"), btn("🌐 Loyihalar", data="btn_sites"), btn("👨‍💻 Dasturchi", data="btn_creator")],
         ]
@@ -1618,13 +1618,12 @@ async def cmd_pinreset(message: types.Message, command: CommandObject = None):
 
 @dp.message(Command("video"))
 async def cmd_video(message: types.Message, command: CommandObject = None):
-    """YouTube havolasini video fayl bo'lib qaytaradi (yt-dlp orqali)."""
+    """YouTube/Instagram havolasini video fayl bo'lib qaytaradi (yt-dlp orqali)."""
     arg = (command.args or "").strip() if command else ""
     url = arg if arg.startswith("http") else f"https://{arg}" if arg else ""
-    if not videodl.youtube_video_id(url):
-        return await notify(message, "Ko'rinishi: <code>/video "
-                                     "https://www.youtube.com/watch?v=...</code>\n"
-                                     "Hozircha faqat YouTube havollari.")
+    if not videodl.video_id(url):
+        return await notify(message, "Ko'rinishi: <code>/video https://www.youtube.com/watch?v=...</code>\n"
+                                     "Yoki Instagram reel: <code>/video https://www.instagram.com/reel/.../</code>")
     await notify(message, "⏳ Video yuklanmoqda... Bu 15–60 sekund vaqt olishi mumkin.")
     res = await videodl.download(url)
     try:

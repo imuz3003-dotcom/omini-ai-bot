@@ -21,37 +21,52 @@ import videodl
 class YoutubeVideoId(unittest.TestCase):
     def test_watch_url_returns_id(self):
         self.assertEqual(
-            videodl.youtube_video_id("https://www.youtube.com/watch?v=dQw4w9WgXcQ"),
+            videodl.video_id("https://www.youtube.com/watch?v=dQw4w9WgXcQ"),
             "dQw4w9WgXcQ")
 
     def test_short_url_returns_id(self):
         self.assertEqual(
-            videodl.youtube_video_id("https://youtu.be/dQw4w9WgXcQ"),
+            videodl.video_id("https://youtu.be/dQw4w9WgXcQ"),
             "dQw4w9WgXcQ")
 
     def test_shorts_url_returns_id(self):
         self.assertEqual(
-            videodl.youtube_video_id("https://youtube.com/shorts/abc123-XY9"),
+            videodl.video_id("https://youtube.com/shorts/abc123-XY9"),
             "abc123-XY9")
 
     def test_extra_params_ignored(self):
         self.assertEqual(
-            videodl.youtube_video_id(
+            videodl.video_id(
                 "https://www.youtube.com/watch?si=xyz&v=dQw4w9WgXcQ&t=42"),
             "dQw4w9WgXcQ")
 
     def test_non_youtube_rejected(self):
-        for url in ("https://www.instagram.com/reel/abc/",
-                    "https://vk.com/video123",
+        for url in ("https://vk.com/video123",
                     "https://example.com/watch?v=abc"):
-            self.assertIsNone(videodl.youtube_video_id(url), url)
+            self.assertIsNone(videodl.video_id(url), url)
 
     def test_youtube_without_id_rejected(self):
         for url in ("https://youtube.com/",
                     "https://www.youtube.com/results?search_query=hi",
                     "youtube.com/watch?v=abc",
                     ""):
-            self.assertIsNone(videodl.youtube_video_id(url), repr(url))
+            self.assertIsNone(videodl.video_id(url), repr(url))
+
+    def test_instagram_reel_returns_shortcode(self):
+        self.assertEqual(
+            videodl.video_id("https://www.instagram.com/reel/DgiLhGbOACI/"
+                             "?utm_source=ig_web_copy_link&cnvx=NTc4MTIwNjQ2YQ=="),
+            "DgiLhGbOACI")
+
+    def test_instagram_p_and_tv_paths(self):
+        self.assertEqual(videodl.video_id("https://instagram.com/p/Abc123/"), "Abc123")
+        self.assertEqual(videodl.video_id("https://www.instagram.com/tv/Abc123"), "Abc123")
+
+    def test_instagram_bare_page_rejected(self):
+        for url in ("https://www.instagram.com/",
+                    "https://www.instagram.com/username/",
+                    "https://www.instagram.com/explore/tags/cat/"):
+            self.assertIsNone(videodl.video_id(url), url)
 
 
 class BuildArgs(unittest.TestCase):
@@ -93,6 +108,10 @@ class ClassifyFailure(unittest.TestCase):
 
     def test_video_unavailable(self):
         log = "ERROR: Video unavailable. This video has been removed."
+        self.assertEqual(videodl.classify_failure(log, timed_out=False), "unavailable")
+
+    def test_instagram_login_required_is_unavailable(self):
+        log = "ERROR: Login required: To access this reel, please log into your account."
         self.assertEqual(videodl.classify_failure(log, timed_out=False), "unavailable")
 
     def test_timeout_wins_over_log(self):
