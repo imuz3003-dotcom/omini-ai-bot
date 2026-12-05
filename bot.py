@@ -1624,13 +1624,17 @@ async def cmd_video(message: types.Message, command: CommandObject = None):
     if not videodl.video_id(url):
         return await notify(message, "Ko'rinishi: <code>/video &lt;havola&gt;</code> — "
                                      "YouTube, Instagram reel yoki TikTok videosi.")
-    await notify(message, "⏳ Video yuklanmoqda... Bu 15–60 sekund vaqt olishi mumkin.")
+    wait_msg = await notify(message, "⏳ Video yuklanmoqda... Bu 15–60 sekund vaqt olishi mumkin.")
     res = await videodl.download(url)
     try:
         if res["ok"]:
             await message.answer_video(
                 video=types.FSInputFile(res["file"]),
                 caption=os.path.basename(res["file"])[:120])
+            try:
+                await wait_msg.delete()
+            except TelegramAPIError:
+                pass  # o'chirish muvaffaqiyatsizligi yuklashni bekor qilmaydi
         else:
             text = videodl.FAILURE_MESSAGES[res["error"]]
             if res["error"] == "generic":
